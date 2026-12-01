@@ -5,7 +5,7 @@
 [![English](https://img.shields.io/badge/Language-English-blue?style=flat-square)](README.md)
 [![繁體中文](https://img.shields.io/badge/語言-繁體中文-red?style=flat-square)](README_zh-TW.md)
 
-![Version](https://img.shields.io/badge/Version-v2.1.0-blue?logo=git)
+![Version](https://img.shields.io/badge/Version-v2.2.0-blue?logo=git)
 ![Python](https://img.shields.io/badge/Python-3.10%20%7C%203.11%20%7C%203.12%20%7C%203.13%20%7C%203.14-3776AB?logo=python&logoColor=white)
 ![Discord.py](https://img.shields.io/badge/Discord.py-v2.7.0%2B-5865F2?logo=discord&logoColor=white)
 ![Lavalink](https://img.shields.io/badge/Lavalink-v4.0%2B-FF3366?logo=audacity&logoColor=white)
@@ -62,9 +62,9 @@ You can invite the pre-hosted **DJ Donut** cluster directly to your server:
 
 ## Player Interface
 
-DJ Donut 2.1.0 uses Discord Components V2 for the player shown by `/play` and `/nowplaying`. The main row provides shuffle, replay, pause/resume, skip, and favorite. The menu provides volume, repeat, rewind 15 seconds, forward 15 seconds, queue, autoplay, EQ, speed, Sing Along, lyrics, and stop.
+DJ Donut uses Discord Components V2 for the player shown by `/play` and `/nowplaying`. The main row provides shuffle, replay, pause/resume, skip, and favorite. The menu provides volume, repeat, rewind 15 seconds, forward 15 seconds, queue, autoplay, EQ, speed, Sing Along, lyrics, and stop.
 
-Read the [English player and upgrade guide](docs/player-interface.en.md), [繁體中文指南](docs/player-interface.md), and [v2.1.0 release notes](docs/releases/v2.1.0.md). The guide covers voice status permissions, playback speed and session defaults, and Discord theme and progress-bar limits. Existing installations need no new environment variables or dependencies.
+Read the [English player and upgrade guide](docs/player-interface.en.md), [繁體中文指南](docs/player-interface.md), and [v2.2.0 release notes](docs/releases/v2.2.0.md). The guide covers voice status permissions, playback speed and session defaults, and Discord theme and progress-bar limits. Existing installations need no new environment variables or dependencies.
 
 ---
 
@@ -257,6 +257,13 @@ discord-music-bot/
 ---
 
 ## Changelog
+
+### v2.2.0 (2026-12-01)
+
+- **Playback recovery** — A native stream lookup timeout advances to the next queued track. A failed Discord player card update preserves audio already playing.
+- **Lavalink playback** — Resolve the original track URL first and fall back to YouTube Music and YouTube searches. Start playback with filters and volume in the same request in most cases, and skip redundant native stream preloads.
+- **Queue display** — Split long pages across Discord embed fields and keep song titles visible when long URLs exceed the space available.
+- **Upgrade** — Existing configuration and database data can be reused. [English and Traditional Chinese release notes](docs/releases/v2.2.0.md)
 
 ### v2.1.0 (2026-11-20)
 

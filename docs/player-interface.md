@@ -1,6 +1,6 @@
-# DJ Donut 2.1.0 播放介面
+# DJ Donut 播放介面
 
-[繁體中文](player-interface.md) · [English](player-interface.en.md) · [README](../README_zh-TW.md) · [v2.1.0 發行說明](releases/v2.1.0.md)
+[繁體中文](player-interface.md) · [English](player-interface.en.md) · [README](../README_zh-TW.md) · [v2.2.0 發行說明](releases/v2.2.0.md)
 
 ## 卡片配置
 
@@ -34,16 +34,16 @@
 
 Discord 決定卡片的背景、字型、按鈕樣式與手機排版；使用者主題會影響實際外觀。機器人無法指定截圖中的整體漸層背景或綠色膠囊標籤，因此播放狀態使用綠色圓點表示。進度條是顯示用途，Discord 機器人訊息不支援可拖曳滑桿；跳轉可使用選單中的倒退／快轉或 `/seek`。
 
-## 升級至 2.1.0
+## 升級至 2.2.0
 
 1. 正常停止機器人，保留現有 `.env`、`data/` 與自訂設定。
-2. 將工作目錄更新至 2.1.0 程式碼。Python 部署沿用 `requirements.txt` 與既有啟動方式；Docker 部署使用 `docker compose up -d --build` 重建並啟動。
+2. 將工作目錄更新至 v2.2.0。Python 部署沿用 `requirements.txt` 與既有啟動方式。Docker 部署使用 `docker compose up -d --build` 重建並啟動。
 3. 在各語音頻道檢查機器人的「設定語音頻道狀態」權限；若要在離開後清除狀態，可另外授予「管理頻道」。缺少此權限仍可播放音樂。
 4. Python 部署重新執行 `python3 main.py`；播放歌曲或使用 `/nowplaying` 產生新版卡片，確認控制選單與語音頻道狀態。
 
 無須新增環境變數、相依套件或手動遷移資料庫；專案既有需求已包含 discord.py 2.7 以上。原有斜線指令繼續可用。
 
-## 2.1.0 可靠性與執行環境
+## 可靠性與執行環境
 
 每個房間的播放流程會依序執行；共用控制需加入同一語音房並符合原本的 DJ 權限。停止會取消待處理的播放工作，舊音訊回呼不會推進另一首歌。
 

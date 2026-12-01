@@ -6,6 +6,7 @@ import pytest
 
 from core.models import GuildMusicState, Song
 from core.player import _refresh_progress_card
+from ui.embeds import build_queue_embed
 from ui.player_card import make_player_progress
 from ui.views import MusicControllerView, refresh_nowplaying_message
 
@@ -42,6 +43,49 @@ def interaction():
 def controls(view):
     return {item.custom_id: item for item in view.walk_children()
             if isinstance(item, (discord.ui.Button, discord.ui.Select))}
+
+
+def test_queue_keeps_every_song_and_link_when_page_needs_multiple_fields(player):
+    bot, state, _ = player
+    requester = SimpleNamespace(mention='<@123456789012345678>')
+    for idx in range(1, 21):
+        state.queue.append(Song({
+            'title': f'Track {idx} ' + 'X' * 60,
+            'webpage_url': f'https://www.youtube.com/watch?v={idx:011d}',
+            'duration': 200,
+        }, requester))
+
+    embed = build_queue_embed(bot, state, page=2)
+    assert len(embed.fields) > 2
+    assert all(len(field.value) <= 1024 for field in embed.fields)
+    assert len(embed) <= 6000
+    rows = [line for field in embed.fields[1:] for line in field.value.splitlines() if line.startswith('`')]
+    assert [line.split()[0] for line in rows] == [f'`{idx}.`' for idx in range(11, 21)]
+    assert all(f'https://www.youtube.com/watch?v={idx:011d}' in row for idx, row in zip(range(11, 21), rows, strict=True))
+
+
+def test_queue_keeps_titles_when_track_links_exceed_embed_limits(player):
+    bot, state, _ = player
+    oversized_url = 'https://example.com/' + 'a' * 1500
+    state.current.title = 'A long current title ' + 'X' * 2000
+    state.current.url = oversized_url
+    for idx in range(1, 11):
+        state.queue.append(Song({
+            'title': f'Queued track {idx}',
+            'webpage_url': oversized_url if idx == 1 else 'https://example.com/' + str(idx) * 850,
+        }, state.current.requester))
+
+    embed = build_queue_embed(bot, state)
+    assert len(embed) <= 6000
+    assert all(len(field.value) <= 1024 for field in embed.fields)
+    assert 'A long current title' in embed.fields[0].value
+    assert oversized_url not in embed.fields[0].value
+    rows = [line for field in embed.fields[1:] for line in field.value.splitlines() if line.startswith('`')]
+    assert [line.split()[0] for line in rows] == [f'`{idx}.`' for idx in range(1, 11)]
+    assert all(f'Queued track {idx}' in row for idx, row in zip(range(1, 11), rows, strict=True))
+    assert 'https://' not in rows[0]
+    assert ('https://example.com/' + '2' * 850) in rows[1]
+    assert 'https://' not in rows[-1]
 
 
 def test_card_serializes_as_one_v2_container_with_working_controls(player):

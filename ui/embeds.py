@@ -1,4 +1,5 @@
 from typing import TYPE_CHECKING, Optional, Tuple
+from urllib.parse import quote
 
 import discord
 
@@ -9,6 +10,11 @@ from lyrics import get_synced_lyrics_snippet
 
 if TYPE_CHECKING:
     from core.node import MusicNodeBot
+
+
+_EMBED_FIELD_VALUE_LIMIT = 1024
+_EMBED_TEXT_LIMIT = 6000
+_QUEUE_FIELD_NAME = "📋 待播歌曲清單"
 
 
 def make_progress_bar(elapsed: int, total: int, length: int = 14) -> str:
@@ -87,6 +93,50 @@ def build_nowplaying_embed(bot: 'MusicNodeBot', song: Optional[Song], state: Gui
     return embed
 
 
+def _queue_song_title(title: str, limit: int) -> str:
+    title = " ".join(title.split())[:limit]
+    return discord.utils.escape_markdown(discord.utils.escape_mentions(title))
+
+
+def _queue_song_link(title: str, url: str, link_budget: int) -> str:
+    if url.startswith(("https://", "http://")) and len(title) + len(url) + 4 <= link_budget:
+        escaped_url = quote(url, safe=":/?#[]@!$&'*+,;=%")
+        linked_title = f"[{title}]({escaped_url})"
+        if len(linked_title) <= link_budget:
+            return linked_title
+    return title
+
+
+def _queue_rows(song: Song, position: int) -> tuple[str, str]:
+    duration = f"`{format_duration(song.duration)}`" if song.duration else "`直播`"
+    requester = getattr(song.requester, 'mention', '未知')
+    prefix = f"`{position}.` "
+    suffix = f" — {duration} ({requester})"
+    title = _queue_song_title(song.title, 48)
+    linked_title = _queue_song_link(title, song.url, _EMBED_FIELD_VALUE_LIMIT - len(prefix) - len(suffix))
+    return f"{prefix}{title}{suffix}", f"{prefix}{linked_title}{suffix}"
+
+
+def _add_queue_page(embed: discord.Embed, songs: list[Song], start_idx: int, header: str) -> None:
+    rows = [_queue_rows(song, idx) for idx, song in enumerate(songs, start=start_idx + 1)]
+    # Reserve room for the metadata and a field heading for each row in the worst case.
+    link_budget = (_EMBED_TEXT_LIMIT - len(embed) - len(header) - len(_QUEUE_FIELD_NAME)
+                   - sum(len(plain) + len(_QUEUE_FIELD_NAME) + 1 for plain, _ in rows))
+    field_value = header
+    for plain, linked in rows:
+        extra_length = len(linked) - len(plain)
+        row = plain
+        if extra_length <= link_budget:
+            row = linked
+            link_budget -= extra_length
+        if len(field_value) + len(row) + 1 > _EMBED_FIELD_VALUE_LIMIT:
+            embed.add_field(name=_QUEUE_FIELD_NAME, value=field_value, inline=False)
+            field_value = row
+        else:
+            field_value = f"{field_value}\n{row}"
+    embed.add_field(name=_QUEUE_FIELD_NAME, value=field_value, inline=False)
+
+
 def build_queue_embed(bot: 'MusicNodeBot', state: GuildMusicState, lang: Optional[str] = None, page: int = 1, per_page: int = 10) -> discord.Embed:
     guild_lang = lang or resolve_locale(guild_id=state.guild_id)
     embed = discord.Embed(
@@ -99,9 +149,12 @@ def build_queue_embed(bot: 'MusicNodeBot', state: GuildMusicState, lang: Optiona
         dur = cur.duration or 0
         time_tag = f"`[{format_duration(elapsed)} / {format_duration(dur)}]`" if dur else "`[LIVE 直播]`"
         req_m = getattr(cur.requester, 'mention', '未知')
+        details = f"\n⏱️ {time_tag} • 👤 點播者: {req_m}"
+        title = _queue_song_title(cur.title, 160)
+        title = _queue_song_link(title, cur.url, _EMBED_FIELD_VALUE_LIMIT - len(details) - 4)
         embed.add_field(
             name="▶️ 正在播放 (Now Playing)",
-            value=f"**[{cur.title}]({cur.url})**\n⏱️ {time_tag} • 👤 點播者: {req_m}",
+            value=f"**{title}**{details}",
             inline=False
         )
     else:
@@ -112,32 +165,18 @@ def build_queue_embed(bot: 'MusicNodeBot', state: GuildMusicState, lang: Optiona
     total_pages = max(1, (total_items + per_page - 1) // per_page)
     cur_page = max(1, min(page, total_pages))
 
-    if total_items == 0:
-        embed.add_field(name="📋 待播歌曲清單", value="*待播佇列目前是空的，輸入 `/play` 點播歌曲吧！*", inline=False)
-    else:
-        start_idx = (cur_page - 1) * per_page
-        end_idx = min(total_items, start_idx + per_page)
-        total_seconds = sum((s.duration or 0) for s in q_list)
-        total_dur_str = format_duration(total_seconds) if total_seconds else "未知"
-
-        queue_lines = []
-        for idx in range(start_idx, end_idx):
-            s = q_list[idx]
-            s_dur = f"`{format_duration(s.duration)}`" if s.duration else "`直播`"
-            req_m = getattr(s.requester, 'mention', '未知')
-            queue_lines.append(f"`{idx + 1}.` [{s.title[:48]}]({s.url}) — {s_dur} ({req_m})")
-
-        header_meta = f"總計 `{total_items}` 首歌曲 • 預估總時長 `{total_dur_str}` • 第 `{cur_page}/{total_pages}` 頁\n\n"
-        embed.add_field(
-            name="📋 待播歌曲清單",
-            value=header_meta + "\n".join(queue_lines),
-            inline=False
-        )
-
     loop_str = t(f'loop_{state.loop_mode}', lang=guild_lang)
     embed.set_footer(
         text=f"第 {cur_page}/{total_pages} 頁 • 🔁 循環: {loop_str} • 📻 自動接歌: {'開啟' if state.autoplay else '關閉'} • 🔊 音量: {int(state.volume * 100)}%"
     )
+    if total_items == 0:
+        embed.add_field(name=_QUEUE_FIELD_NAME, value="*待播佇列目前是空的，輸入 `/play` 點播歌曲吧！*", inline=False)
+    else:
+        start_idx = (cur_page - 1) * per_page
+        total_seconds = sum((s.duration or 0) for s in q_list)
+        total_dur_str = format_duration(total_seconds) if total_seconds else "未知"
+        header = f"總計 `{total_items}` 首歌曲 • 預估總時長 `{total_dur_str}` • 第 `{cur_page}/{total_pages}` 頁\n"
+        _add_queue_page(embed, q_list[start_idx:start_idx + per_page], start_idx, header)
     return embed
 
 

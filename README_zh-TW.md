@@ -5,7 +5,7 @@
 [![English](https://img.shields.io/badge/Language-English-blue?style=flat-square)](README.md)
 [![繁體中文](https://img.shields.io/badge/語言-繁體中文-red?style=flat-square)](README_zh-TW.md)
 
-![版本](https://img.shields.io/badge/版本-v2.1.0-blue?logo=git)
+![版本](https://img.shields.io/badge/版本-v2.2.0-blue?logo=git)
 ![Python](https://img.shields.io/badge/Python-3.10%20%7C%203.11%20%7C%203.12%20%7C%203.13%20%7C%203.14-3776AB?logo=python&logoColor=white)
 ![Discord.py](https://img.shields.io/badge/Discord.py-v2.7.0%2B-5865F2?logo=discord&logoColor=white)
 ![Lavalink](https://img.shields.io/badge/Lavalink-v4.0%2B-FF3366?logo=audacity&logoColor=white)
@@ -62,9 +62,9 @@
 
 ## 播放介面
 
-DJ Donut 2.1.0 的 `/play` 與 `/nowplaying` 會顯示 Discord Components V2 播放卡片。主按鈕提供打亂、重播、暫停／繼續、下一首與收藏；下拉選單依序提供音量、循環、倒退 15 秒、快轉 15 秒、待播清單、自動接歌、等化器、速度、跟唱模式、歌詞與停止。
+DJ Donut 的 `/play` 與 `/nowplaying` 會顯示 Discord Components V2 播放卡片。主按鈕提供打亂、重播、暫停／繼續、下一首與收藏；下拉選單依序提供音量、循環、倒退 15 秒、快轉 15 秒、待播清單、自動接歌、等化器、速度、跟唱模式、歌詞與停止。
 
-請參閱[繁體中文播放與升級指南](docs/player-interface.md)、[English guide](docs/player-interface.en.md) 及 [v2.1.0 發行說明](docs/releases/v2.1.0.md)。指南包含語音狀態權限、播放速度與房間工作階段預設，以及 Discord 主題與進度條限制。既有安裝無須新增環境變數或相依套件。
+請參閱[繁體中文播放與升級指南](docs/player-interface.md)、[English guide](docs/player-interface.en.md) 及 [v2.2.0 發行說明](docs/releases/v2.2.0.md)。指南包含語音狀態權限、播放速度與房間工作階段預設，以及 Discord 主題與進度條限制。既有安裝無須新增環境變數或相依套件。
 
 ---
 
@@ -257,6 +257,13 @@ DJ-Donut/
 ---
 
 ## 📝 更新日誌
+
+### v2.2.0 (2026-12-01)
+
+- **播放恢復**：原生音源解析逾時會繼續嘗試下一首。Discord 播放卡片更新失敗時，已開始的音訊仍會繼續播放。
+- **Lavalink 播放**：優先解析原始曲目網址，並以 YouTube Music 和 YouTube 搜尋作為備援。通常可在一次請求內開始播放並套用音量和音效，也會略過多餘的原生音源預載。
+- **待播清單**：依 Discord 的長度限制將清單分成多個欄位。連結過長時仍會顯示曲名。
+- **升級方式**：可沿用既有設定與資料庫。[中英文發行說明](docs/releases/v2.2.0.md)
 
 ### v2.1.0 (2026-11-20)
 
