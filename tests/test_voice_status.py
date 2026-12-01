@@ -7,7 +7,7 @@ import pytest
 
 from core.models import GuildMusicState, Song, safe_disconnect, safe_pause_resume
 from core.node import MusicNodeBot
-from core.player import _ensure_queue_or_finish, _send_clean_nowplaying
+from core.player import _ensure_queue_or_finish, _lyrics_worker, _send_clean_nowplaying
 from core.voice_status import clear_client_voice_status, clear_voice_status, format_voice_status, sync_voice_status
 
 
@@ -149,13 +149,77 @@ async def test_clear_waits_for_slow_status_update_so_no_old_title_remains(room):
     assert channel.edit.await_args.kwargs['status'] is None
 
 
-async def test_playback_sets_voice_status_even_when_no_text_channel_is_available(room, monkeypatch):
+@pytest.mark.parametrize('preload_native_stream', [True, False])
+async def test_playback_prepares_media_even_when_no_text_channel_is_available(room, monkeypatch, preload_native_stream):
     state, channel = room
     monkeypatch.setattr('core.player._resolve_target_text_channel', lambda guild, current_state: None)
+    preload = AsyncMock()
+    lyrics = AsyncMock()
+    monkeypatch.setattr('core.player._preload_and_lyrics_worker', preload)
+    monkeypatch.setattr('core.player._lyrics_worker', lyrics)
     bot = SimpleNamespace(node_name='DJ Donut')
     guild = SimpleNamespace(name='Test guild')
-    await _send_clean_nowplaying(bot, guild, state, state.current)
+    await _send_clean_nowplaying(bot, guild, state, state.current, preload_native_stream=preload_native_stream)
+    await state.preload_task
     channel.edit.assert_awaited_once_with(status='🎵 Song A')
+    if preload_native_stream:
+        preload.assert_awaited_once_with(bot, guild, state, state.current)
+        lyrics.assert_not_awaited()
+    else:
+        lyrics.assert_awaited_once_with(bot, guild, state, state.current)
+        preload.assert_not_awaited()
+    assert state.progress_task is None
+
+
+async def test_media_preparation_does_not_wait_for_the_discord_card(room, monkeypatch):
+    state, channel = room
+    bot = SimpleNamespace(node_name='DJ Donut')
+    guild = SimpleNamespace(id=123, name='Test guild')
+    sending = asyncio.Event()
+    preparing = asyncio.Event()
+    release_send = asyncio.Event()
+    forbidden = discord.Forbidden(SimpleNamespace(status=403, reason='Forbidden'), 'missing permissions')
+
+    async def send_card(**kwargs):
+        sending.set()
+        await release_send.wait()
+        raise forbidden
+
+    async def prepare_media(*args):
+        await sending.wait()
+        preparing.set()
+
+    state.text_channel = SimpleNamespace(send=send_card)
+    channel.send = AsyncMock(side_effect=forbidden)
+    monkeypatch.setattr('core.player._preload_and_lyrics_worker', prepare_media)
+    task = asyncio.create_task(_send_clean_nowplaying(bot, guild, state, state.current))
+    try:
+        await asyncio.wait_for(preparing.wait(), timeout=1)
+        assert not task.done()
+    finally:
+        release_send.set()
+        await task
+        if state.preload_task and not state.preload_task.done():
+            state.preload_task.cancel()
+            await asyncio.gather(state.preload_task, return_exceptions=True)
+    assert state.nowplaying_message is None
+
+
+@pytest.mark.parametrize('sing_along', [True, False])
+async def test_lyrics_fetch_refreshes_only_when_visible(room, monkeypatch, sing_along):
+    state, _ = room
+    state.sing_along = sing_along
+    state.nowplaying_message = Mock()
+    lyrics = ('text', 'provider', True)
+    refresh = AsyncMock()
+    monkeypatch.setattr('core.player.asyncio.sleep', AsyncMock())
+    monkeypatch.setattr('core.player.get_lyrics_async', AsyncMock(return_value=lyrics))
+    monkeypatch.setattr('core.player.refresh_nowplaying_message', refresh)
+
+    await _lyrics_worker(SimpleNamespace(), SimpleNamespace(), state, state.current)
+
+    assert state.current_lyrics == lyrics
+    assert refresh.await_count == int(sing_along)
 
 
 async def test_native_pause_resume_updates_voice_status(room, monkeypatch):

@@ -99,7 +99,7 @@ async def _lyrics_worker(bot: Any, guild: discord.Guild, state: GuildMusicState,
         lyrics_res = await get_lyrics_async(song.title, song.uploader or "")
         if state.is_playing and state.current == song and lyrics_res:
             state.current_lyrics = lyrics_res
-            if lyrics_res[2] and state.nowplaying_message:
+            if lyrics_res[2] and state.sing_along and state.nowplaying_message:
                 try:
                     await refresh_nowplaying_message(bot, state)
                 except Exception:
@@ -137,24 +137,33 @@ def _resolve_target_text_channel(guild: Optional[discord.Guild], state: GuildMus
     return state.text_channel
 
 
-async def _send_clean_nowplaying(bot: Any, guild: discord.Guild, state: GuildMusicState, song: Song) -> None:
-    await sync_voice_status(state)
-    target_channel = _resolve_target_text_channel(guild, state)
-    if not target_channel:
-        logger.warning(f"[{bot.node_name}] 未能為伺服器【{guild.name}】找到可發送 Now Playing 卡片的文字頻道")
-        return
-
+async def _send_clean_nowplaying(
+    bot: Any, guild: discord.Guild, state: GuildMusicState, song: Song, *, preload_native_stream: bool = True,
+) -> None:
     if state.current_view:
         with contextlib.suppress(Exception):
             state.current_view.stop()
+        state.current_view = None
     state.cancel_progress_task()
     state.cancel_preload_task()
 
     old_msg = state.nowplaying_message
     state.nowplaying_message = None
+    generation = state.playback_generation
+    prepare_media = _preload_and_lyrics_worker if preload_native_stream else _lyrics_worker
+    state.preload_task = asyncio.create_task(prepare_media(bot, guild, state, song))
+
+    await sync_voice_status(state)
     if old_msg:
         with contextlib.suppress(Exception):
             await old_msg.delete()
+
+    if not _playback_is_current(state, song, generation):
+        return
+    target_channel = _resolve_target_text_channel(guild, state)
+    if not target_channel:
+        logger.warning(f"[{bot.node_name}] 未能為伺服器【{guild.name}】找到可發送 Now Playing 卡片的文字頻道")
+        return
 
     view = MusicControllerView(bot, state)
     state.current_view = view
@@ -170,10 +179,18 @@ async def _send_clean_nowplaying(bot: Any, guild: discord.Guild, state: GuildMus
                 msg = await vch.send(view=view)
                 state.text_channel = vch
 
-    if msg:
+    if msg and _playback_is_current(state, song, generation):
         state.nowplaying_message = msg
-        state.progress_task = bot.loop.create_task(_progress_updater(bot, guild, state, song))
-        state.preload_task = bot.loop.create_task(_preload_and_lyrics_worker(bot, guild, state, song))
+        state.progress_task = asyncio.create_task(_progress_updater(bot, guild, state, song))
+
+
+async def _announce_playback(
+    bot: Any, guild: discord.Guild, state: GuildMusicState, song: Song, *, preload_native_stream: bool = True,
+) -> None:
+    try:
+        await _send_clean_nowplaying(bot, guild, state, song, preload_native_stream=preload_native_stream)
+    except Exception:
+        logger.warning('[%s] Could not update the playback display for guild %s', bot.node_name, guild.id, exc_info=True)
 
 
 def _failure_backoff(failures: int) -> float:
@@ -269,16 +286,18 @@ def _is_external_music_url(url: str) -> bool:
 async def _resolve_wavelink_track(bot: Any, song: Song) -> None:
     if song.wavelink_track:
         return
-    try:
-        tracks = await wavelink.Playable.search(song.title)
-        if not tracks and song.url and not _is_external_music_url(song.url):
-            tracks = await wavelink.Playable.search(song.url)
-        if not tracks:
-            tracks = await wavelink.Playable.search(f"ytsearch:{song.title}")
+    candidates: list[tuple[str, str | None]] = [(song.title, "ytmsearch"), (song.title, "ytsearch")]
+    if song.url.startswith(('https://', 'http://')) and not _is_external_music_url(song.url):
+        candidates.insert(0, (song.url, None))
+    for query, source in candidates:
+        try:
+            tracks = await wavelink.Playable.search(query, source=source)
+        except Exception as search_err:
+            logger.warning("[%s] Lavalink 搜尋音軌略過 (%s): %s", bot.node_name, source or 'URL', search_err)
+            continue
         if tracks:
             song.wavelink_track = tracks[0]
-    except Exception as search_err:
-        logger.warning(f"[{bot.node_name}] Lavalink 搜尋音軌略過 ({search_err})")
+            return
 
 
 async def _try_play_wavelink(
@@ -295,23 +314,25 @@ async def _try_play_wavelink(
     try:
         state.active_engine = "⚡ Lavalink v4 (Opus Passthrough)"
         filters = build_wavelink_filters(state)
-        await vc.set_filters(filters)
+        volume = int(state.volume * 100)
+        # Wavelink's play() uses the current volume when its volume argument is 0.
+        if volume == 0 and vc.volume != 0:
+            await vc.set_volume(0)
         if state.playback_generation != generation or state.current is not song:
             return True
-        await vc.play(song.wavelink_track, start=seek_offset * 1000)
-        if state.playback_generation != generation or state.current is not song:
-            await safe_stop(vc, reason="cancelled_request")
-            return True
-        state.consecutive_failures = 0
-        set_playback_position(state, seek_offset)
-        if hasattr(vc, 'set_volume'):
-            await vc.set_volume(int(state.volume * 100))
-        logger.info(f"[{bot.node_name}] 🎶 正在播放 (Lavalink): {song.title} (伺服器: {guild.name})")
-        await _send_clean_nowplaying(bot, guild, state, song)
-        return True
+        await vc.play(song.wavelink_track, start=seek_offset * 1000, filters=filters, volume=volume)
     except Exception as e:
         logger.warning(f"[{bot.node_name}] Lavalink 播放異常 ({e})，自動切換至極限原生獨立引擎...")
         return False
+
+    if state.playback_generation != generation or state.current is not song:
+        await safe_stop(vc, reason="cancelled_request")
+        return True
+    state.consecutive_failures = 0
+    set_playback_position(state, seek_offset)
+    logger.info(f"[{bot.node_name}] 🎶 正在播放 (Lavalink): {song.title} (伺服器: {guild.name})")
+    await _announce_playback(bot, guild, state, song, preload_native_stream=False)
+    return True
 
 
 async def _handle_consecutive_failure(bot: Any, guild: discord.Guild, state: GuildMusicState, song: Optional[Song] = None, notify_single: bool = False) -> bool:
@@ -341,13 +362,13 @@ async def _handle_consecutive_failure(bot: Any, guild: discord.Guild, state: Gui
     return False
 
 
-def _native_start_valid(state: GuildMusicState, song: Song, generation: int) -> bool:
+def _playback_is_current(state: GuildMusicState, song: Song, generation: int) -> bool:
     return state.playback_generation == generation and state.current is song and state.is_playing
 
 
 async def _wait_first_audio(source: BufferedAudioSource, state: GuildMusicState, song: Song, generation: int) -> bool:
     for _ in range(50):
-        if not _native_start_valid(state, song, generation):
+        if not _playback_is_current(state, song, generation):
             return False
         if source.first_frame.is_set():
             return True
@@ -384,18 +405,12 @@ async def _start_native_ffmpeg_playback(bot: Any, guild: discord.Guild, state: G
             await asyncio.sleep(0.05)
             state.is_seeking = False
 
-        if not _native_start_valid(state, song, generation):
+        if not _playback_is_current(state, song, generation):
             buffered_source.cleanup()
             return True
         if asyncio.iscoroutinefunction(getattr(vc, 'play', None)):
             raise RuntimeError('Native playback requires a synchronous voice client')
         vc.play(audio_source, after=make_after_callback(bot, guild, state))
-
-        set_playback_position(state, seek_offset)
-        state.consecutive_failures = 0
-        logger.info(f"[{bot.node_name}] 🎶 正在播放: {song.title} (伺服器: {guild.name})")
-        await _send_clean_nowplaying(bot, guild, state, song)
-        return True
     except Exception as e:
         logger.error(f"[{bot.node_name} Play Error] 播放失敗: {e}")
         state.is_seeking = False
@@ -403,6 +418,12 @@ async def _start_native_ffmpeg_playback(bot: Any, guild: discord.Guild, state: G
             buffered_source.cleanup()
         invalidate_cached_stream(stream_cache_key(song.url, song.title))
         return await _handle_consecutive_failure(bot, guild, state, song, notify_single=False)
+
+    set_playback_position(state, seek_offset)
+    state.consecutive_failures = 0
+    logger.info(f"[{bot.node_name}] 🎶 正在播放: {song.title} (伺服器: {guild.name})")
+    await _announce_playback(bot, guild, state, song)
+    return True
 
 
 async def _ensure_native_vc(bot: Any, state: GuildMusicState, vc: Any) -> Any:
@@ -460,7 +481,11 @@ async def _attempt_next_song(
         return None, True
 
     state.active_engine = "🔥 Native Studio Engine (384k VBR)"
-    stream_url = await _resolve_song_stream(next_song)
+    try:
+        stream_url = await _resolve_song_stream(next_song)
+    except asyncio.TimeoutError:
+        logger.warning("[%s] 提取串流逾時: %s", bot.node_name, next_song.title)
+        stream_url = ''
     if state.playback_generation != generation or state.current is not next_song or not state.is_playing:
         return vc, True
     if not stream_url:
@@ -468,7 +493,7 @@ async def _attempt_next_song(
             f"[{bot.node_name}] 無法提取串流: {next_song.title} (連續失敗: {state.consecutive_failures + 1})，自動嘗試下一首..."
         )
         should_abort = await _handle_consecutive_failure(bot, guild, state, next_song, notify_single=True)
-        return vc, should_abort
+        return vc, should_abort or state.playback_generation != generation
 
     done = await _start_native_ffmpeg_playback(bot, guild, state, vc, next_song, seek_offset)
     return vc, done

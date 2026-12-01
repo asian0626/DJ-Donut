@@ -7,7 +7,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace as NS
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, call
 
 import discord
 import pytest
@@ -19,6 +19,7 @@ from core.models import GuildMusicState, Song, make_after_callback
 from core.node import MusicNodeBot
 from core.dispatcher import _select_bot_from_candidates
 from metrics import create_app
+from settings import __version__
 from storage import Storage
 from ui.views import MusicControllerView
 from ytdl import _run_bounded, run_media, run_metadata
@@ -318,7 +319,7 @@ def test_start_script_check_uses_existing_supported_venv(tmp_path):
     env = {**os.environ, "PYTHONPATH": str(script.parent)}
     result = subprocess.run(["/bin/bash", str(tmp_path / "start.sh"), "--check"], capture_output=True, text=True, env=env, timeout=10)  # noqa: S603 -- repository script in a temporary test directory
     assert result.returncode == 0, result.stderr
-    assert "2.1.0" in result.stdout
+    assert f"DJ Donut {__version__}" in result.stdout
 
 
 async def test_cancelled_command_cannot_enqueue_late_metadata(room):
@@ -401,7 +402,8 @@ def test_start_script_rejects_unsupported_environment_without_recreating_it(tmp_
     assert executable.read_text() == "#!/bin/sh\nexit 1\n"
 
 
-async def test_native_start_resets_failure_count_only_after_audio_frame(room, monkeypatch):
+@pytest.mark.parametrize("display_error", [None, RuntimeError("Discord display unavailable")])
+async def test_native_start_keeps_audio_and_resets_failures_after_first_frame(room, monkeypatch, display_error):
     state, first, _, vc, guild, bot = room
     state.current = first
     state.is_playing = True
@@ -413,10 +415,11 @@ async def test_native_start_resets_failure_count_only_after_audio_frame(room, mo
     monkeypatch.setattr(player, "BufferedAudioSource", Mock(return_value=buffered))
     monkeypatch.setattr(player.discord, "PCMVolumeTransformer", Mock(return_value=NS()))
     monkeypatch.setattr(player, "apply_encoder_bitrate", Mock())
-    monkeypatch.setattr(player, "_send_clean_nowplaying", AsyncMock())
+    monkeypatch.setattr(player, "_send_clean_nowplaying", AsyncMock(side_effect=display_error))
     vc.play = Mock()
     assert await player._start_native_ffmpeg_playback(bot, guild, state, vc, first, 0)
     vc.play.assert_called_once()
+    buffered.cleanup.assert_not_called()
     assert state.consecutive_failures == 0
 
 
@@ -460,3 +463,133 @@ async def test_recovering_controls_allow_stop_but_not_pause(room):
     event = NS(user=NS(id=42, voice=NS(channel=vc.channel)), guild_id=123, locale="en-US", response=NS(send_message=AsyncMock()))
     assert not await view._can_change_player(event)
     assert await view._can_change_player(event, allow_reconnecting=True)
+
+
+async def test_lavalink_prefers_track_url_over_title_search(room, monkeypatch):
+    _, first, _, _, _, bot = room
+    linked_track = object()
+    search = AsyncMock(return_value=[linked_track])
+    monkeypatch.setattr(player, "wavelink", NS(Playable=NS(search=search)))
+
+    await player._resolve_wavelink_track(bot, first)
+
+    assert first.wavelink_track is linked_track
+    search.assert_awaited_once_with(first.url, source=None)
+
+
+async def test_lavalink_uses_youtube_if_url_and_youtube_music_search_raise(room, monkeypatch):
+    _, first, _, _, _, bot = room
+    fallback_track = object()
+    search = AsyncMock(side_effect=[RuntimeError("url unavailable"), RuntimeError("search unavailable"), [fallback_track]])
+    monkeypatch.setattr(player, "wavelink", NS(Playable=NS(search=search)))
+
+    await player._resolve_wavelink_track(bot, first)
+
+    assert first.wavelink_track is fallback_track
+    assert search.await_args_list == [
+        call(first.url, source=None),
+        call(first.title, source="ytmsearch"),
+        call(first.title, source="ytsearch"),
+    ]
+
+
+async def test_lavalink_searches_by_title_for_spotify_metadata(room, monkeypatch):
+    _, _, _, _, _, bot = room
+    song = Song({"title": "Example Song", "webpage_url": "https://open.spotify.com/track/Example123"}, None)
+    fallback_track = object()
+    search = AsyncMock(return_value=[fallback_track])
+    monkeypatch.setattr(player, "wavelink", NS(Playable=NS(search=search)))
+
+    await player._resolve_wavelink_track(bot, song)
+
+    assert song.wavelink_track is fallback_track
+    search.assert_awaited_once_with(song.title, source="ytmsearch")
+
+
+@pytest.mark.parametrize("volume,previous_volume", [(0.65, 100), (0, 100), (0, 0)])
+async def test_lavalink_starts_with_filters_and_volume_even_if_display_fails(room, monkeypatch, volume, previous_volume):
+    state, song, _, vc, guild, bot = room
+    state.current = song
+    state.is_playing = True
+    state.volume = volume
+    state.consecutive_failures = 2
+    song.wavelink_track = object()
+    bot.lavalink_connected = True
+    vc.filters = object()
+    vc.volume = previous_volume
+    filters = object()
+
+    async def play(*args, **kwargs):
+        if volume == 0 and previous_volume != 0:
+            vc.set_volume.assert_awaited_once_with(0)
+
+    vc.play = AsyncMock(side_effect=play)
+    vc.set_volume = AsyncMock()
+    display = AsyncMock(side_effect=RuntimeError("Discord display unavailable"))
+    monkeypatch.setattr(player, "HAS_WAVELINK", True)
+    monkeypatch.setattr(player, "build_wavelink_filters", Mock(return_value=filters))
+    monkeypatch.setattr(player, "_send_clean_nowplaying", display)
+
+    assert await player._try_play_wavelink(bot, guild, state, vc, song, seek_offset=12)
+    vc.play.assert_awaited_once_with(song.wavelink_track, start=12000, filters=filters, volume=int(volume * 100))
+    if volume != 0 or previous_volume == 0:
+        vc.set_volume.assert_not_awaited()
+    display.assert_awaited_once_with(bot, guild, state, song, preload_native_stream=False)
+    assert state.consecutive_failures == 0
+
+
+async def test_stream_extraction_timeout_advances_to_next_song(room, monkeypatch):
+    state, first, second, vc, guild, bot = room
+    state.queue.extend([first, second])
+    state.text_channel = NS(send=AsyncMock())
+    monkeypatch.setattr(player, "_try_play_wavelink", AsyncMock(return_value=False))
+    monkeypatch.setattr(player, "_failure_backoff", lambda _: 0)
+    monkeypatch.setattr(player, "run_media", AsyncMock(side_effect=[asyncio.TimeoutError, ("https://example.com/audio", None, 0)]))
+    start = AsyncMock(return_value=True)
+    monkeypatch.setattr(player, "_start_native_ffmpeg_playback", start)
+
+    await player.play_next(bot, guild)
+
+    assert state.current is second and state.is_playing
+    assert not state.queue
+    assert state.consecutive_failures == 1
+    state.text_channel.send.assert_awaited_once()
+    start.assert_awaited_once_with(bot, guild, state, vc, second, 0)
+
+
+async def test_stop_during_stream_timeout_does_not_record_a_late_failure(room, monkeypatch):
+    state, first, _, _, guild, bot = room
+    state.queue.append(first)
+
+    async def timed_out(_):
+        state.cleanup()
+        raise asyncio.TimeoutError
+
+    monkeypatch.setattr(player, "_try_play_wavelink", AsyncMock(return_value=False))
+    monkeypatch.setattr(player, "run_media", timed_out)
+    failure = AsyncMock()
+    monkeypatch.setattr(player, "_handle_consecutive_failure", failure)
+
+    await player.play_next(bot, guild)
+
+    failure.assert_not_awaited()
+    assert state.current is None and not state.is_playing
+
+
+async def test_stop_while_reporting_stream_timeout_does_not_restart_autoplay(room, monkeypatch):
+    state, first, second, _, guild, bot = room
+    state.queue.append(first)
+    state.autoplay = True
+    state.last_played = second
+    state.text_channel = NS(send=AsyncMock(side_effect=lambda *_: state.cleanup()))
+    monkeypatch.setattr(player, "_try_play_wavelink", AsyncMock(return_value=False))
+    monkeypatch.setattr(player, "_failure_backoff", lambda _: 0)
+    monkeypatch.setattr(player, "run_media", AsyncMock(side_effect=asyncio.TimeoutError))
+    recommend = AsyncMock(return_value=second)
+    monkeypatch.setattr(player, "fetch_autoplay_recommendation", recommend)
+
+    await player.play_next(bot, guild)
+
+    recommend.assert_not_awaited()
+    state.text_channel.send.assert_awaited_once()
+    assert state.current is None and not state.is_playing
