@@ -49,10 +49,8 @@ propcache==0.5.4
     #   yarl
 pycparser==3.12
     # via cffi
-pynacl==1.5.0
-    # via
-    #   -r requirements.txt
-    #   discord-py
+pynacl==1.6.2
+    # via -r requirements.txt
 python-dotenv==1.2.4
     # via -r requirements.txt
 redis==8.1.0
