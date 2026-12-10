@@ -12,6 +12,7 @@ Design goals
   on every change" approach. A legacy ``guild_settings.json`` is imported
   automatically on first run.
 """
+import contextlib
 import copy
 import json
 import logging
@@ -66,6 +67,7 @@ class Storage:
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._conn: Optional[sqlite3.Connection] = None
+        self._retry_delay = 0.0
         self._load()
 
     # ------------------------------------------------------------------ db
@@ -78,8 +80,9 @@ class Storage:
             try:
                 conn.execute("PRAGMA journal_mode=WAL")
                 conn.execute("PRAGMA synchronous=NORMAL")
+                conn.execute("PRAGMA wal_autocheckpoint=1000")
             except sqlite3.Error:
-                logger.debug("Could not enable WAL", exc_info=True)
+                logger.debug("Could not enable WAL / autocheckpoint", exc_info=True)
             conn.executescript(_SCHEMA)
             conn.commit()
             self._conn = conn
@@ -158,7 +161,8 @@ class Storage:
             self._wake.wait()
             if self._stop.is_set():
                 break
-            time.sleep(self.debounce)   # coalesce bursts of writes
+            if self._stop.wait(max(self.debounce, self._retry_delay)):
+                break
             self._wake.clear()
             try:
                 self.flush()
@@ -194,28 +198,31 @@ class Storage:
 
     def flush(self) -> None:
         """Synchronously persist everything that changed since the last flush."""
-        with self._lock:
-            dirty, self._dirty = self._dirty, set()
-            snapshot: Dict[_Dirty, Any] = {}
-            for kind, ident in dirty:
-                if kind == "guild":
-                    snapshot[(kind, ident)] = copy.deepcopy(self._guilds.get(ident))
-                elif kind == "fav":
-                    snapshot[(kind, ident)] = copy.deepcopy(self._favorites.get(ident))
-                elif kind == "queue":
-                    snapshot[(kind, ident)] = copy.deepcopy(self._queues.get(ident))
-        if not snapshot:
-            return
-        try:
-            with self._db_lock:
+        with self._db_lock:
+            with self._lock:
+                dirty, self._dirty = self._dirty, set()
+                snapshot: Dict[_Dirty, Any] = {}
+                for kind, ident in dirty:
+                    if kind == "guild":
+                        snapshot[(kind, ident)] = copy.deepcopy(self._guilds.get(ident))
+                    elif kind == "fav":
+                        snapshot[(kind, ident)] = copy.deepcopy(self._favorites.get(ident))
+                    elif kind == "queue":
+                        snapshot[(kind, ident)] = copy.deepcopy(self._queues.get(ident))
+            if not snapshot:
+                return
+            try:
                 conn = self._connect()
                 with conn:
                     for (kind, ident), data in snapshot.items():
                         self._write_snapshot_row(conn, kind, ident, data)
-        except sqlite3.Error:
-            logger.exception("SQLite write failed; will retry")
-            with self._lock:
-                self._dirty |= dirty
+                self._retry_delay = 0.0
+            except sqlite3.Error:
+                self._retry_delay = min(30.0, max(1.0, self._retry_delay * 2))
+                logger.exception("SQLite write failed; retrying in %.1fs", self._retry_delay)
+                with self._lock:
+                    self._dirty |= dirty
+                self._wake.set()
 
     def close(self) -> None:
         self._stop.set()
@@ -226,6 +233,8 @@ class Storage:
         self.flush()
         with self._db_lock:
             if self._conn is not None:
+                with contextlib.suppress(sqlite3.Error):
+                    self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
                 try:
                     self._conn.close()
                 finally:

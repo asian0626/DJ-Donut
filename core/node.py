@@ -7,6 +7,7 @@ import discord
 from discord.ext import commands
 
 from config import (
+    FORCE_LAVALINK,
     HAS_WAVELINK,
     LAVALINK_INSECURE_TLS,
     LAVALINK_PASSWORD,
@@ -27,6 +28,8 @@ from core.models import (
     safe_voice_connect,
 )
 from core.player import play_next
+from core.recovery import sdk_reconnecting, wait_for_transport
+from core.voice_status import clear_voice_status, sync_voice_status
 from httpclient import get_http_session
 from storage import delete_queue_snapshot, load_queue_snapshots, save_queue_snapshot
 
@@ -70,7 +73,7 @@ class MusicNodeBot(commands.Bot):
         self._cleanup_task_started = False
 
         super().__init__(
-            command_prefix=[f"{node_id}!", f"!{node_id}", "!"],
+            command_prefix=commands.when_mentioned,
             intents=intents,
             help_command=None
         )
@@ -81,13 +84,25 @@ class MusicNodeBot(commands.Bot):
             self.states[gid] = GuildMusicState(gid)
         return self.states[gid]
 
+    async def close(self) -> None:
+        try:
+            self.snapshot_all_states()
+            for state in list(self.states.values()):
+                recovery = state.recovery_task
+                state.cleanup()
+                if recovery is not None:
+                    await asyncio.gather(recovery, return_exceptions=True)
+                await state.voice_status.close()
+        finally:
+            await super().close()
+
     async def _init_lavalink_if_configured(self) -> None:
         if not (HAS_WAVELINK and LAVALINK_URI):
             return
-        if len(TOKENS) > 1:
+        if len(TOKENS) > 1 and not FORCE_LAVALINK:
             self.lavalink_connected = False
             if self.node_id == 1:
-                logger.info(f"[{self.node_name}] 🎛️ 檢測到啟用多機矩陣 ({len(TOKENS)} 隻機器人)，為確保各語音房 100% 獨立純淨音訊與發送無衝突，全面啟用極限調校原生獨立引擎！")
+                logger.info(f"[{self.node_name}] 🎛️ 檢測到啟用多機矩陣 ({len(TOKENS)} 隻機器人)，為確保各語音房 100% 獨立純淨音訊與發送無衝突，全面啟用極限調校原生獨立引擎！(如需強制使用外部 Lavalink，請設置 FORCE_LAVALINK=1)")
             return
         if not await check_lavalink_health(LAVALINK_URI, LAVALINK_PASSWORD):
             self.lavalink_connected = False
@@ -131,22 +146,41 @@ class MusicNodeBot(commands.Bot):
             return
         await play_next(self, player.guild)
 
-    async def _handle_self_disconnected(self, guild: discord.Guild, prev_channel: Any) -> None:
+    def _begin_voice_recovery(self, guild: discord.Guild, state: GuildMusicState, channel: Any) -> bool:
+        if state.expected_disconnect:
+            return True
+        vc = guild.voice_client
+        if vc and is_vc_connected(vc):
+            return True
+        if not vc or not state.current or channel is None or not sdk_reconnecting(vc):
+            return False
+        if not state.recovery_task or state.recovery_task.done():
+            state.reconnecting = True
+            state.recovery_task = asyncio.create_task(wait_for_transport(self, guild, state, vc, channel))
+        return True
+
+    async def _handle_self_disconnected(self, guild: discord.Guild, prev_channel: Any, *, allow_recovery: bool = True) -> None:
         state = self.get_state(guild.id)
+        if allow_recovery and self._begin_voice_recovery(guild, state, prev_channel):
+            return
+        generation = state.voice_generation
+        current_channel = state.voice_channel
+        if prev_channel is not None and current_channel is not None and prev_channel.id != current_channel.id:
+            return
         was_unexpected = (state.voice_channel is not None or state.is_playing) and not state.skip_requested
         old_np_msg = state.nowplaying_message
         text_ch = state.text_channel
+        await clear_voice_status(state, prev_channel, expected_generation=generation)
+        if state.voice_generation != generation:
+            return
         state.cleanup()
         if old_np_msg:
             try:
                 await old_np_msg.delete()
             except Exception:
                 logger.debug("Ignored exception in _handle_self_disconnected", exc_info=True)
-        bg = self.get_guild(guild.id) or guild
-        vc = (bg.voice_client if bg else None) or discord.utils.get(getattr(self, 'voice_clients', []), guild__id=guild.id)
-        if vc:
-            await safe_stop(vc)
-            await safe_disconnect(vc)
+        if not await self._disconnect_if_current(guild, state, generation):
+            return
         if was_unexpected and text_ch and prev_channel:
             try:
                 from i18n import t
@@ -161,6 +195,18 @@ class MusicNodeBot(commands.Bot):
                 await text_ch.send(embed=embed)
             except Exception:
                 logger.debug("Ignored exception in _handle_self_disconnected", exc_info=True)
+
+    async def _disconnect_if_current(self, guild: discord.Guild, state: GuildMusicState, generation: int) -> bool:
+        if state.voice_generation != generation:
+            return False
+        bg = self.get_guild(guild.id) or guild
+        vc = (bg.voice_client if bg else None) or discord.utils.get(getattr(self, 'voice_clients', []), guild__id=guild.id)
+        if vc:
+            await safe_stop(vc)
+            if state.voice_generation != generation:
+                return False
+            await safe_disconnect(vc)
+        return True
 
     def _schedule_auto_leave(self, vc: Any, state: GuildMusicState) -> None:
         t_task = state._auto_leave_task
@@ -187,8 +233,12 @@ class MusicNodeBot(commands.Bot):
         guild = member.guild
         bot_uid = self.user.id if self.user else None
         if member.id == bot_uid:
+            state = self.get_state(guild.id)
+            state.voice_generation += 1
             if after.channel is not None:
-                self.get_state(guild.id).voice_channel = after.channel
+                state.expected_disconnect = False
+                state.voice_channel = after.channel
+                await sync_voice_status(state)
             else:
                 await self._handle_self_disconnected(guild, before.channel)
             return
@@ -215,6 +265,7 @@ class MusicNodeBot(commands.Bot):
     async def on_guild_remove(self, guild: discord.Guild) -> None:
         st = self.states.pop(guild.id, None)
         if st:
+            await clear_voice_status(st)
             st.cleanup()
 
     async def _periodic_state_cleanup(self) -> None:
@@ -277,13 +328,20 @@ class MusicNodeBot(commands.Bot):
             tch_id = snap.get('text_channel_id')
             if tch_id:
                 st.text_channel = guild.get_channel(tch_id)
+            if not st.text_channel and guild:
+                if vch and hasattr(vch, 'send'):
+                    st.text_channel = vch
+                else:
+                    st.text_channel = guild.system_channel or next(
+                        (c for c in guild.text_channels if c.permissions_for(guild.me).send_messages), None
+                    )
             st.voice_channel = vch
             for it in items[:200]:
                 req_id = it.get('requester_id')
                 requester = (guild.get_member(req_id) if req_id else None) or guild.me or humans[0]
                 st.queue.append(Song.from_snapshot(it, requester))
             await safe_voice_connect(self, vch, timeout=20.0)
-            logger.info(f"[{self.node_name}] 🔄 已為伺服器 {guild.name} 恢復 {len(st.queue)} 首中斷前的待播歌曲")
+            logger.info(f"[{self.node_name}] 🔄 已為伺服器【{guild.name}】語音房【{vch.name}】恢復 {len(st.queue)} 首待播歌曲")
             await play_next(self, guild)
         except Exception as e:
             logger.warning(f"[{self.node_name}] 恢復隊列快照失敗 (guild={gid}): {e}")

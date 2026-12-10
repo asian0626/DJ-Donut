@@ -17,6 +17,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from aiohttp import web
 
+from core.models import is_vc_connected, is_vc_playing
 from settings import METRICS_HOST, METRICS_PORT, __version__, logger
 
 _lock = threading.Lock()
@@ -67,14 +68,26 @@ def timed_extraction(func: Callable[..., Any]) -> Callable[..., Any]:
 
 def _node_status(bot: Any) -> Dict[str, Any]:
     states = getattr(bot, "states", {}) or {}
-    active = [s for s in states.values() if getattr(s, "is_playing", False)]
+    active_rooms = []
+    for gid, s in states.items():
+        if getattr(s, "is_playing", False):
+            cur = getattr(s, "current", None)
+            vch = getattr(s, "voice_channel", None)
+            tch = getattr(s, "text_channel", None)
+            active_rooms.append({
+                "guild_id": gid,
+                "voice_channel": getattr(vch, "name", str(vch)) if vch else None,
+                "text_channel": getattr(tch, "name", str(tch)) if tch else None,
+                "song_title": getattr(cur, "title", None) if cur else None,
+            })
     return {
         "node_id": getattr(bot, "node_id", None),
         "name": getattr(bot, "node_name", None),
         "ready": bool(bot.is_ready()) if hasattr(bot, "is_ready") else False,
         "lavalink": bool(getattr(bot, "lavalink_connected", False)),
         "guilds": len(getattr(bot, "guilds", []) or []),
-        "active_rooms": len(active),
+        "active_rooms": len(active_rooms),
+        "rooms": active_rooms,
         "queued_songs": sum(len(getattr(s, "queue", [])) for s in states.values()),
     }
 
@@ -129,10 +142,39 @@ def create_app(get_bots: Callable[[], Sequence[Any]]) -> web.Application:
     async def status(_: web.Request) -> web.Response:
         return web.json_response(build_status(get_bots()))
 
+    async def diag(_: web.Request) -> web.Response:
+        bots = get_bots()
+        info = []
+        for b in bots:
+            for gid, s in getattr(b, "states", {}).items():
+                vc = getattr(b, "voice_clients", [])
+                matching_vc = next((v for v in vc if getattr(v, "guild", None) and v.guild.id == gid), None)
+                v_conn = getattr(matching_vc, "_connection", None)
+                members = []
+                if s.voice_channel and hasattr(s.voice_channel, "members"):
+                    members = [{"name": m.name, "id": m.id, "bot": m.bot} for m in s.voice_channel.members]
+                info.append({
+                    "node_id": b.node_id,
+                    "guild_id": gid,
+                    "is_playing": s.is_playing,
+                    "reconnecting": getattr(s, "reconnecting", False),
+                    "pending_requests": getattr(s, "pending_requests", 0),
+                    "song": getattr(s.current, "title", None) if s.current else None,
+                    "channel_name": getattr(s.voice_channel, "name", None),
+                    "members": members,
+                    "vc_connected": is_vc_connected(matching_vc),
+                    "vc_playing": is_vc_playing(matching_vc),
+                    "vc_mode": getattr(matching_vc, "mode", None),
+                    "dave_version": getattr(v_conn, "dave_protocol_version", None),
+                    "can_encrypt": getattr(v_conn, "can_encrypt", None),
+                })
+        return web.json_response(info)
+
     app = web.Application()
     app.router.add_get("/healthz", healthz)
     app.router.add_get("/metrics", metrics)
     app.router.add_get("/status", status)
+    app.router.add_get("/diag", diag)
     return app
 
 
