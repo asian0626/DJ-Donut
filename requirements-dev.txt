@@ -2,5 +2,5 @@
 pytest>=8.0.0
 pytest-asyncio>=0.23.0
 ruff>=0.6.0
-mypy>=1.11.0
+mypy>=2.4.1
 types-cachetools>=7.0.0.20260713

@@ -15,7 +15,7 @@ async-timeout==5.0.1
     #   wavelink
 attrs==26.1.0
     # via aiohttp
-cachetools==7.3.0
+cachetools==7.3.6
     # via -r requirements.txt
 certifi==2026.10.23
     # via requests
