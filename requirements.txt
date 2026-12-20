@@ -4,6 +4,6 @@ cachetools>=7.3.6
 davey>=0.1.0
 PyNaCl>=1.6.2
 yt-dlp>=2026.10.21
-python-dotenv>=1.0.0
+python-dotenv>=1.2.4
 spotipy>=2.23.0
 wavelink>=3.4.0
