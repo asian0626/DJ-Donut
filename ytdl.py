@@ -105,3 +105,9 @@ async def run_media(func: Callable[..., T], timeout: float = MEDIA_TIMEOUT) -> T
 
 async def run_metadata(func: Callable[..., T], timeout: float = 20.0) -> T:
     return await _run_bounded(func, API_EXECUTOR, 2, timeout)
+
+
+def shutdown_executors(wait: bool = False) -> None:
+    """Release background media and metadata worker threads on process shutdown."""
+    MEDIA_EXECUTOR.shutdown(wait=wait, cancel_futures=True)
+    API_EXECUTOR.shutdown(wait=wait, cancel_futures=True)

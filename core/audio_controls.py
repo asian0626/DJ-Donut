@@ -144,8 +144,8 @@ async def _apply_effect_setting(bot: Any, state: GuildMusicState, vc: Any, attri
                 set_playback_position(state, position, paused=was_paused)
         else:
             await _restart_native(bot, state, vc, position, was_paused)
-        if attribute == 'filter':
-            save_guild_setting(state.guild_id, 'filter', value)
+        if attribute in ('filter', 'bassboost'):
+            save_guild_setting(state.guild_id, attribute, value)
     except Exception as exc:
         setattr(state, attribute, previous)
         if state.current is song:
@@ -168,6 +168,18 @@ async def apply_player_eq(bot: Any, state: GuildMusicState, vc: Any, preset: str
         raise ValueError('Unknown equalizer preset')
     async with state.audio_control_lock:
         await _apply_effect_setting(bot, state, vc, 'filter', preset)
+
+
+async def apply_player_bassboost(bot: Any, state: GuildMusicState, vc: Any, level: str) -> None:
+    if level not in BASSBOOST_PRESETS:
+        raise ValueError('Unknown bassboost preset')
+    async with state.audio_control_lock:
+        if state.current and vc and is_vc_connected(vc) and is_vc_active(vc):
+            await _apply_effect_setting(bot, state, vc, 'bassboost', level)
+            return
+        state.bassboost = level
+        save_guild_setting(state.guild_id, 'bassboost', level)
+        state.touch()
 
 
 async def apply_player_speed(bot: Any, state: GuildMusicState, vc: Any, speed: float) -> None:

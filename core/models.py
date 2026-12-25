@@ -18,13 +18,15 @@ from config import (
     EQ_PRESETS,
     MAX_QUEUE_SIZE,
     get_ffmpeg_options,
+    get_guild_settings,
     invalidate_cached_stream,
     is_stream_url_expired,
-    load_all_guild_settings,
     logger,
     run_media,
     stream_cache_key,
 )
+
+_SILENCE_FRAME = bytes(3840)
 
 
 class BufferedAudioSource(discord.AudioSource):
@@ -41,11 +43,45 @@ class BufferedAudioSource(discord.AudioSource):
         self.max_silence_frames = max_silence_frames
         self._consecutive_silence = 0
         self._stop_event = threading.Event()
+        self._cleanup_lock = threading.Lock()
+        self._cleaned = False
         self._finished = False
         self.first_frame = threading.Event()
+        self._waiter_lock = threading.Lock()
+        self._waiters: list[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = []
         self._started = False
         self._thread = threading.Thread(target=self._worker, daemon=True)
         self._thread.start()
+
+    def _notify_waiters(self) -> None:
+        with self._waiter_lock:
+            waiters = list(self._waiters)
+        for loop, event in waiters:
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(event.set)
+
+    async def wait_ready(self, timeout: float = 5.0) -> bool:
+        """Await the first PCM frame or stream EOF without polling."""
+        if self.first_frame.is_set():
+            return True
+        if self._finished:
+            return False
+        loop = asyncio.get_running_loop()
+        event = asyncio.Event()
+        waiter = (loop, event)
+        with self._waiter_lock:
+            if self.first_frame.is_set():
+                return True
+            if self._finished:
+                return False
+            self._waiters.append(waiter)
+        try:
+            await asyncio.wait_for(event.wait(), timeout=timeout)
+        finally:
+            with self._waiter_lock:
+                if waiter in self._waiters:
+                    self._waiters.remove(waiter)
+        return self.first_frame.is_set()
 
     def __del__(self):
         try:
@@ -67,12 +103,16 @@ class BufferedAudioSource(discord.AudioSource):
                 data = self.source.read()
                 if not data:
                     self._finished = True
+                    self._notify_waiters()
                     break
-                self.first_frame.set()
+                if not self.first_frame.is_set():
+                    self.first_frame.set()
+                    self._notify_waiters()
                 self._put_frame(data)
         except Exception:
             logger.debug("BufferedAudioSource worker stopped", exc_info=True)
             self._finished = True
+            self._notify_waiters()
 
     def is_opus(self) -> bool:
         return False
@@ -96,7 +136,7 @@ class BufferedAudioSource(discord.AudioSource):
                 )
                 self._finished = True
                 return b''
-            return bytes(3840)
+            return _SILENCE_FRAME
 
     def _drain_buffer(self) -> None:
         try:
@@ -108,7 +148,13 @@ class BufferedAudioSource(discord.AudioSource):
             logger.debug("Ignored exception in cleanup", exc_info=True)
 
     def cleanup(self) -> None:
+        with self._cleanup_lock:
+            if self._cleaned:
+                return
+            self._cleaned = True
         self._stop_event.set()
+        self._finished = True
+        self._notify_waiters()
         self._drain_buffer()
         if hasattr(self.source, 'cleanup') and callable(self.source.cleanup):
             try:
@@ -207,7 +253,7 @@ class GuildMusicState:
         self.current_view: Optional[discord.ui.View | discord.ui.LayoutView] = None
         self.progress_task: Optional[asyncio.Task[Any]] = None
         self.preload_task: Optional[asyncio.Task[Any]] = None
-        self. _auto_leave_task: Optional[asyncio.Task[Any]] = None
+        self._auto_leave_task: Optional[asyncio.Task[Any]] = None
         self.nowplaying_message: Optional[discord.Message] = None
         self.voice_channel: Optional[Any] = None
         self.voice_status = VoiceChannelStatus()
@@ -228,6 +274,11 @@ class GuildMusicState:
             self.preload_task.cancel()
             self.preload_task = None
 
+    def cancel_auto_leave_task(self) -> None:
+        if self._auto_leave_task and not self._auto_leave_task.done():
+            self._auto_leave_task.cancel()
+        self._auto_leave_task = None
+
     def touch(self) -> None:
         self.last_active = time.time()
 
@@ -240,6 +291,7 @@ class GuildMusicState:
         self.last_active = time.time()
         self.cancel_progress_task()
         self.cancel_preload_task()
+        self.cancel_auto_leave_task()
         if self.current_view:
             try:
                 self.current_view.stop()
@@ -269,7 +321,7 @@ class GuildMusicState:
         return max(0, MAX_QUEUE_SIZE - len(self.queue))
 
     def load_persisted_settings(self) -> None:
-        data = load_all_guild_settings().get(str(self.guild_id), {})
+        data = get_guild_settings(self.guild_id)
         if "volume" in data:
             self.volume = float(data["volume"])
         if "lang" in data:

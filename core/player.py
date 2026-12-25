@@ -111,12 +111,32 @@ async def _lyrics_worker(bot: Any, guild: discord.Guild, state: GuildMusicState,
         logger.debug("Ignored exception in _preload_and_lyrics_worker", exc_info=True)
 
 
-async def _preload_after_delay(state: GuildMusicState, song: Song) -> None:
-    await asyncio.sleep(3)
+async def _preload_upcoming_stream_safe(state: GuildMusicState, song: Song) -> None:
     try:
         await _preload_upcoming_stream(state, song)
+    except asyncio.CancelledError:
+        pass
     except Exception:
         logger.debug('Next-track preload failed', exc_info=True)
+
+
+def schedule_next_preload(state: GuildMusicState, vc: Any = None) -> None:
+    """Trigger immediate background preloading for the next queued song on the native engine."""
+    if not state.is_playing or not state.current or not state.queue:
+        return
+    if (vc is not None and hasattr(vc, 'filters')) or 'Lavalink' in state.active_engine:
+        return
+    upcoming = state.queue[0]
+    if not upcoming or (upcoming.stream_url and not is_stream_url_expired(upcoming.stream_url)):
+        return
+    if state.preload_task and not state.preload_task.done():
+        return
+    state.preload_task = asyncio.create_task(_preload_upcoming_stream_safe(state, state.current))
+
+
+async def _preload_after_delay(state: GuildMusicState, song: Song) -> None:
+    await asyncio.sleep(3)
+    await _preload_upcoming_stream_safe(state, song)
 
 
 async def _preload_and_lyrics_worker(bot: Any, guild: discord.Guild, state: GuildMusicState, song: Song) -> None:
@@ -366,7 +386,26 @@ def _playback_is_current(state: GuildMusicState, song: Song, generation: int) ->
     return state.playback_generation == generation and state.current is song and state.is_playing
 
 
+async def _wait_first_audio_event(wait_ready: Any, state: GuildMusicState, song: Song, generation: int) -> bool:
+    deadline = time.monotonic() + 5.0
+    while True:
+        if not _playback_is_current(state, song, generation):
+            return False
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError('FFmpeg produced no audio within 5 seconds')
+        try:
+            if await wait_ready(timeout=min(0.5, remaining)):
+                return _playback_is_current(state, song, generation)
+            raise RuntimeError('FFmpeg ended without producing audio frames')
+        except asyncio.TimeoutError:
+            continue
+
+
 async def _wait_first_audio(source: BufferedAudioSource, state: GuildMusicState, song: Song, generation: int) -> bool:
+    wait_ready = getattr(source, 'wait_ready', None)
+    if callable(wait_ready):
+        return await _wait_first_audio_event(wait_ready, state, song, generation)
     for _ in range(50):
         if not _playback_is_current(state, song, generation):
             return False

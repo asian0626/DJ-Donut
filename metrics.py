@@ -27,6 +27,10 @@ _counters: Dict[str, float] = {
     "extraction_seconds_sum": 0.0,
     "play_failures_total": 0,
     "songs_played_total": 0,
+    "background_timeouts_total": 0,
+    "voice_reconnects_total": 0,
+    "voice_recoveries_total": 0,
+    "voice_recovery_failures_total": 0,
 }
 _STARTED_AT = time.time()
 
@@ -121,6 +125,10 @@ def render_prometheus(bots: Sequence[Any]) -> str:
     metric("extraction_seconds_sum", "counter", "Total seconds spent extracting streams", round(c["extraction_seconds_sum"], 3))
     metric("play_failures_total", "counter", "Playback failures", c["play_failures_total"])
     metric("songs_played_total", "counter", "Songs started", c["songs_played_total"])
+    metric("background_timeouts_total", "counter", "Background media/metadata task timeouts", c.get("background_timeouts_total", 0))
+    metric("voice_reconnects_total", "counter", "Voice transport reconnects observed", c.get("voice_reconnects_total", 0))
+    metric("voice_recoveries_total", "counter", "Voice transport recoveries succeeded", c.get("voice_recoveries_total", 0))
+    metric("voice_recovery_failures_total", "counter", "Voice transport recoveries failed", c.get("voice_recovery_failures_total", 0))
     lines.append("# HELP donut_node_ready Whether a bot node is ready")
     lines.append("# TYPE donut_node_ready gauge")
     lines.extend(

@@ -3,11 +3,10 @@ import discord
 from discord import app_commands
 from config import (
     LAVALINK_URI,
-    save_guild_setting,
     logger
 )
 from i18n import t
-from core.audio_controls import apply_player_eq, seek_player
+from core.audio_controls import apply_player_bassboost, apply_player_eq, seek_player
 from core.models import (
     GuildMusicState,
     get_playback_elapsed,
@@ -179,23 +178,25 @@ async def _handle_bitrate(interaction: discord.Interaction, kbps: Optional[int] 
 
     target_kbps = kbps if kbps is not None else max_limit_kbps
     target_bps = target_kbps * 1000
-
-    if target_bps > max_limit_bps:
-        await interaction.response.send_message(
-            f"⚠️ 此伺服器等級最高支援 `{max_limit_kbps} kbps`！將為您調整為 `{max_limit_kbps} kbps`。",
-            ephemeral=True,
-        )
+    clamped = target_bps > max_limit_bps
+    if clamped:
         target_bps = max_limit_bps
         target_kbps = max_limit_kbps
 
+    await interaction.response.defer()
     try:
         await channel.edit(bitrate=target_bps)
-        embed = discord.Embed(title="🎚️ 語音房音質位元率已更新", color=0x2ECC71)
+        desc = (
+            f"⚠️ 此伺服器等級最高支援 `{max_limit_kbps} kbps`，已自動調整為上限值。"
+            if clamped
+            else None
+        )
+        embed = discord.Embed(title="🎚️ 語音房音質位元率已更新", description=desc, color=0x2ECC71)
         embed.add_field(name="📍 語音頻道", value=channel.mention, inline=True)
         embed.add_field(name="📶 當前音質", value=f"`{target_kbps} kbps` (原: `{cur_kbps} kbps`)", inline=True)
         embed.add_field(name="🚀 伺服器上限", value=f"`{max_limit_kbps} kbps`", inline=True)
         embed.set_footer(text="💡 提示：聆聽音樂時，請關閉個人 Discord 設定的「Krisp 降噪」避免背景樂器被過濾！")
-        await interaction.response.send_message(embed=embed)
+        await interaction.followup.send(embed=embed)
     except discord.Forbidden:
         embed = discord.Embed(
             title="⚠️ 機器人缺少「管理頻道」權限",
@@ -209,9 +210,9 @@ async def _handle_bitrate(interaction: discord.Interaction, kbps: Optional[int] 
             color=0xE67E22,
         )
         embed.set_footer(text="💡 聽歌時請同時關閉個人 Discord「Krisp 降噪」以獲得最佳立體聲效果！")
-        await interaction.response.send_message(embed=embed)
+        await interaction.followup.send(embed=embed)
     except Exception as e:
-        await interaction.response.send_message(f"❌ 調整失敗: `{e}`", ephemeral=True)
+        await interaction.followup.send(f"❌ 調整失敗: `{e}`", ephemeral=True)
 
 
 async def _handle_bassboost(interaction: discord.Interaction, level: app_commands.Choice[str]) -> None:
@@ -233,17 +234,12 @@ async def _handle_bassboost(interaction: discord.Interaction, level: app_command
     vc: Any = (bot_guild.voice_client if bot_guild else None) or discord.utils.get(
         getattr(b, 'voice_clients', []), guild__id=interaction.guild_id
     )
-    previous = state.bassboost
-    state.bassboost = level.value
     await interaction.response.defer()
     try:
-        if state.current and vc:
-            await apply_player_eq(b, state, vc, state.filter)
-        save_guild_setting(interaction.guild_id, 'bassboost', level.value)
+        await apply_player_bassboost(b, state, vc, level.value)
         await _refresh_nowplaying_after_seek(b, state)
         await interaction.followup.send(t('player_eq_updated', interaction, preset=level.name))
     except (ValueError, RuntimeError):
-        state.bassboost = previous
         await interaction.followup.send(t('player_control_failed', interaction), ephemeral=True)
 
 

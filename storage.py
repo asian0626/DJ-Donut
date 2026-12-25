@@ -245,6 +245,10 @@ class Storage:
         with self._lock:
             return {gid: dict(cfg) for gid, cfg in self._guilds.items()}
 
+    def get_guild_settings(self, guild_id: int) -> Dict[str, Any]:
+        with self._lock:
+            return dict(self._guilds.get(str(guild_id), {}))
+
     def get_guild_setting(self, guild_id: int, key: str, default: Any = None) -> Any:
         with self._lock:
             return self._guilds.get(str(guild_id), {}).get(key, default)
@@ -363,6 +367,10 @@ def load_all_guild_settings() -> Dict[str, Dict[str, Any]]:
 
 
 load_guild_settings = load_all_guild_settings
+
+
+def get_guild_settings(guild_id: int) -> Dict[str, Any]:
+    return get_store().get_guild_settings(guild_id)
 
 
 def get_guild_setting(guild_id: int, key: str, default: Any = None) -> Any:

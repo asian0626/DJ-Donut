@@ -53,12 +53,13 @@ from cache import (
     set_cached_stream,
     stream_cache_key,
 )
-from ytdl import MEDIA_EXECUTOR, get_thread_ytdl, get_ytdl_opts, run_media
+from ytdl import MEDIA_EXECUTOR, get_thread_ytdl, get_ytdl_opts, run_media, shutdown_executors
 from httpclient import close_http_session, get_http_session
 from storage import (
     add_user_favorite,
     clear_user_favorites,
     get_guild_setting,
+    get_guild_settings,
     get_user_favorites,
     load_all_guild_settings,
     load_guild_settings,

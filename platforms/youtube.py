@@ -12,10 +12,13 @@ from config import (
     stream_cache_key,
 )
 from metrics import timed_extraction
+from platforms.apple_music import is_apple_music_url
+from platforms.netease import is_netease_url
 from settings import LASTFM_API_KEY
 
 _AUDIO_EXTS = ('webm', 'm4a', 'opus', 'mp3', 'aac', 'ogg', 'wav')
 _NOISE_RE = re.compile(r'(official\s+video|official\s+audio|mv|lyrics|feat\..*|ft\..*)', re.I)
+_YT_ID_RE = re.compile(r'^[a-zA-Z0-9_-]{11}$')
 
 
 def _is_audio_format(fmt: dict) -> bool:
@@ -61,6 +64,88 @@ def _extract_media_info(data: Optional[dict]) -> Tuple[Optional[str], Optional[s
     return None, None, 0
 
 
+def _is_external_metadata_url(song_url: str) -> bool:
+    if not song_url:
+        return False
+    if "spotify.com" in song_url or song_url.startswith("spotify:"):
+        return True
+    return is_netease_url(song_url) or is_apple_music_url(song_url)
+
+
+def _candidate_entry_url(entry: dict) -> str:
+    for key in ('webpage_url', 'url'):
+        raw = str(entry.get(key) or '').strip()
+        if raw.startswith(('http://', 'https://')):
+            return raw
+        if _YT_ID_RE.match(raw):
+            return f"https://www.youtube.com/watch?v={raw}"
+    vid = str(entry.get('id') or '').strip()
+    if _YT_ID_RE.match(vid):
+        return f"https://www.youtube.com/watch?v={vid}"
+    return ''
+
+
+def _is_resolved_audio_entry(entry: dict) -> bool:
+    if entry.get('_type') in ('url', 'url_transparent'):
+        return False
+    if entry.get('formats'):
+        return True
+    acodec = entry.get('acodec')
+    if acodec and acodec != 'none' and entry.get('url'):
+        return True
+    return bool(entry.get('ext') in _AUDIO_EXTS and entry.get('url'))
+
+
+def _resolve_candidate_entry(entry: dict) -> Optional[dict]:
+    if _is_resolved_audio_entry(entry) and _extract_media_info(entry)[0]:
+        return entry
+    target_url = _candidate_entry_url(entry)
+    if not target_url:
+        return None
+    try:
+        data = get_thread_ytdl(extract_flat=False, noplaylist=True).extract_info(target_url, download=False)
+    except Exception as exc:
+        logger.debug("[Candidate Extract Error] %s: %s", target_url, exc)
+        return None
+    if isinstance(data, dict) and _extract_media_info(data)[0]:
+        return data
+    return None
+
+
+def resolve_search_query_sync(query: str, max_candidates: int = 5) -> Optional[dict]:
+    """List search candidates cheaply (extract_flat=True) and extract only the first playable hit."""
+    try:
+        flat_data = get_thread_ytdl(extract_flat=True, noplaylist=True).extract_info(query, download=False)
+    except Exception as exc:
+        logger.debug("[Flat Search Error] %s: %s", query, exc)
+        return None
+    if not isinstance(flat_data, dict):
+        return None
+    raw_entries = flat_data.get('entries')
+    candidates = raw_entries if isinstance(raw_entries, list) else [flat_data]
+    for entry in candidates[:max_candidates]:
+        if not isinstance(entry, dict):
+            continue
+        resolved = _resolve_candidate_entry(entry)
+        if resolved is not None:
+            return resolved
+    return None
+
+
+def _try_search_with_retries(query: str, backoffs: List[float], label: str) -> Tuple[Optional[str], Optional[str], int]:
+    for attempt, delay in enumerate(backoffs):
+        try:
+            data = resolve_search_query_sync(query)
+            stream_url, thumb, dur = _extract_media_info(data)
+            if stream_url:
+                return stream_url, thumb, dur
+        except Exception as e:
+            logger.debug(f"[{label}] {e}")
+        if attempt < len(backoffs) - 1:
+            time.sleep(delay)
+    return None, None, 0
+
+
 def _try_extract_with_retries(query: str, backoffs: List[float], label: str) -> Tuple[Optional[str], Optional[str], int]:
     for attempt, delay in enumerate(backoffs):
         try:
@@ -78,12 +163,19 @@ def _try_extract_with_retries(query: str, backoffs: List[float], label: str) -> 
 
 def _try_extract_once(query: str, label: str) -> Tuple[Optional[str], Optional[str], int]:
     try:
-        ydl = get_thread_ytdl(extract_flat=False, noplaylist=True)
-        data = ydl.extract_info(query, download=False)
+        data = resolve_search_query_sync(query)
         return _extract_media_info(data)
     except Exception as e:
         logger.debug(f"[{label}] {e}")
         return None, None, 0
+
+
+def _extract_by_url(song_url: str, backoffs: List[float]) -> Tuple[Optional[str], Optional[str], int]:
+    if not song_url or _is_external_metadata_url(song_url):
+        return None, None, 0
+    if song_url.startswith(('ytsearch', 'scsearch')):
+        return _try_search_with_retries(song_url, backoffs, "YTDL Search URL Error")
+    return _try_extract_with_retries(song_url, backoffs, "YTDL URL Extract Error")
 
 
 @timed_extraction
@@ -93,14 +185,11 @@ def extract_stream_url_sync(song_url: str, song_title: str) -> Tuple[Optional[st
     if cached:
         return cached
 
-    stream_url, thumb, dur = None, None, 0
     backoffs = [0.3, 0.8]
-
-    if song_url and not ("spotify.com" in song_url or song_url.startswith("spotify:")):
-        stream_url, thumb, dur = _try_extract_with_retries(song_url, backoffs, "YTDL URL Extract Error")
+    stream_url, thumb, dur = _extract_by_url(song_url, backoffs)
 
     if not stream_url and song_title:
-        stream_url, thumb, dur = _try_extract_with_retries(f"ytsearch5:{song_title}", backoffs, "YTDL Title Search Error")
+        stream_url, thumb, dur = _try_search_with_retries(f"ytsearch5:{song_title}", backoffs, "YTDL Title Search Error")
 
     if not stream_url and song_title:
         clean_title = re.sub(r'[\(\[\{\【\「\『\《\（\［].*?[\)\]\}\】\」\』\》\）\］]', '', song_title).strip()

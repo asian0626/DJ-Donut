@@ -1,5 +1,6 @@
 import re
 from typing import Any, List, Optional
+from urllib.parse import urlsplit
 
 from config import get_cached_metadata, get_http_session, logger, set_cached_metadata
 
@@ -7,6 +8,31 @@ NETEASE_URL_REGEX = re.compile(
     r'(?:https?://)?(?:[a-zA-Z0-9-]+\.)?(?:music\.163\.com|163cn\.tv|163\.lu)/.*?(\b(?:song|playlist|album)\b).*?(?:id=|\/)(\d+)',
     re.IGNORECASE
 )
+
+_NETEASE_SHORT_HOSTS = frozenset({'163cn.tv', '163.lu'})
+
+
+def _parse_netease_host(url: str) -> tuple[str, str]:
+    raw = (url or '').strip()
+    if not raw:
+        return '', ''
+    candidate = raw if '://' in raw else f'https://{raw}'
+    parts = urlsplit(candidate)
+    if parts.scheme not in ('http', 'https') or not parts.hostname:
+        return '', ''
+    return parts.hostname.lower().rstrip('.'), parts.path or ''
+
+
+def is_netease_url(url: str) -> bool:
+    host, _ = _parse_netease_host(url)
+    return host in _NETEASE_SHORT_HOSTS or host == 'music.163.com' or host.endswith('.music.163.com')
+
+
+def _needs_short_redirect(url: str) -> bool:
+    host, path = _parse_netease_host(url)
+    if host in _NETEASE_SHORT_HOSTS:
+        return True
+    return (host == 'music.163.com' or host.endswith('.music.163.com')) and '/s/' in path
 
 _HEADERS = {
     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
@@ -120,38 +146,54 @@ async def _resolve_netease_album(session: Any, item_id: str, resolved_url: str) 
         return None
 
 
+async def _expand_netease_short_url(session: Any, url: str) -> str:
+    if not _needs_short_redirect(url):
+        return url
+    target = url if '://' in url else f'https://{url}'
+    try:
+        async with session.get(
+            target,
+            headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'},
+            allow_redirects=True,
+            max_redirects=5,
+        ) as resp:
+            return str(resp.url)
+    except Exception:
+        return url
+
+
+async def _dispatch_netease_lookup(session: Any, item_type: str, item_id: str, resolved_url: str) -> Optional[dict]:
+    if item_type == 'song':
+        return await _resolve_netease_song(session, item_id)
+    if item_type == 'playlist':
+        return await _resolve_netease_playlist(session, item_id, resolved_url)
+    if item_type == 'album':
+        return await _resolve_netease_album(session, item_id, resolved_url)
+    return None
+
+
 async def resolve_netease(url: str) -> Optional[dict]:
+    if not is_netease_url(url):
+        return None
     cached = get_cached_metadata(url)
     if cached:
         return cached
 
     session = await get_http_session()
-    resolved_url = url
-    if "163cn.tv" in url or "163.lu" in url or "/s/" in url:
-        try:
-            async with session.get(url, headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'}, allow_redirects=True) as resp:
-                resolved_url = str(resp.url)
-        except Exception:
-            resolved_url = url
+    resolved_url = await _expand_netease_short_url(session, url)
+    if not is_netease_url(resolved_url):
+        return None
 
     m = NETEASE_URL_REGEX.search(resolved_url)
     if not m:
         return None
-    item_type = m.group(1).lower()
-    item_id = m.group(2)
+    item_type, item_id = m.group(1).lower(), m.group(2)
     norm_key = f"netease:{item_type}:{item_id}"
     cached_norm = get_cached_metadata(norm_key)
     if cached_norm:
         return cached_norm
 
-    res: Optional[dict] = None
-    if item_type == 'song':
-        res = await _resolve_netease_song(session, item_id)
-    elif item_type == 'playlist':
-        res = await _resolve_netease_playlist(session, item_id, resolved_url)
-    elif item_type == 'album':
-        res = await _resolve_netease_album(session, item_id, resolved_url)
-
+    res = await _dispatch_netease_lookup(session, item_type, item_id, resolved_url)
     if res:
         set_cached_metadata(url, res)
         set_cached_metadata(norm_key, res)
