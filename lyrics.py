@@ -1,3 +1,5 @@
+from bisect import bisect_right
+from functools import lru_cache
 import json
 import re
 import urllib.parse
@@ -16,10 +18,9 @@ def _clean_query_title(track_name: str) -> str:
     return clean_title if clean_title else track_name.strip()
 
 
-def parse_lrc_lines(lrc_text: str) -> List[Tuple[float, str]]:
+@lru_cache(maxsize=64)
+def _parse_lrc_cached(lrc_text: str) -> Tuple[Tuple[float, str], ...]:
     parsed: List[Tuple[float, str]] = []
-    if not lrc_text:
-        return parsed
     for raw_line in lrc_text.splitlines():
         m = _LRC_LINE_REGEX.match(raw_line.strip())
         if m:
@@ -32,17 +33,20 @@ def parse_lrc_lines(lrc_text: str) -> List[Tuple[float, str]]:
             if content:
                 parsed.append((total_sec, content))
     parsed.sort(key=lambda x: x[0])
-    return parsed
+    return tuple(parsed)
+
+
+def parse_lrc_lines(lrc_text: str) -> List[Tuple[float, str]]:
+    if not lrc_text:
+        return []
+    return list(_parse_lrc_cached(lrc_text))
 
 
 def _find_active_lrc_index(lines: List[Tuple[float, str]], elapsed_sec: float) -> int:
-    active_idx = 0
-    for idx, (ts, _) in enumerate(lines):
-        if ts <= elapsed_sec + 0.5:
-            active_idx = idx
-        else:
-            break
-    return active_idx
+    if not lines:
+        return 0
+    idx = bisect_right([ts for ts, _ in lines], elapsed_sec + 0.5) - 1
+    return max(0, idx)
 
 
 def get_synced_lyrics_snippet(lrc_text: str, elapsed_sec: float, context_lines: int = 2) -> str:

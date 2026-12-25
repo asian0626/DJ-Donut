@@ -100,11 +100,12 @@ async def find_best_bot_for_channel(
     if not gid or not voice_channel:
         return None, False
 
-    available_bots: List[Tuple['MusicNodeBot', discord.Guild]] = []
-    for b in NODE_BOTS:
-        guild = await get_or_fetch_bot_guild(b, gid, interaction_guild)
-        if guild:
-            available_bots.append((b, guild))
+    fetched_guilds = await asyncio.gather(
+        *(get_or_fetch_bot_guild(b, gid, interaction_guild) for b in NODE_BOTS)
+    )
+    available_bots: List[Tuple['MusicNodeBot', discord.Guild]] = [
+        (b, guild) for b, guild in zip(NODE_BOTS, fetched_guilds, strict=True) if guild
+    ]
 
     if not available_bots and interaction_guild and NODE_BOTS:
         available_bots.append((NODE_BOTS[0], interaction_guild))

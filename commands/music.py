@@ -42,10 +42,11 @@ from core.dispatcher import (
     get_user_voice_channel,
     guild_dispatch_lock,
 )
-from core.player import play_next, safe_stop, safe_disconnect
+from core.player import play_next, safe_stop, safe_disconnect, schedule_next_preload
 from platforms.spotify import resolve_spotify
 from platforms.netease import is_netease_url as _is_netease_url, resolve_netease
 from platforms.apple_music import is_apple_music_url as _is_apple_music_url, resolve_apple_music
+from platforms.youtube import resolve_search_query_sync
 from ui.embeds import (
     build_queue_embed,
     build_song_queued_embed,
@@ -218,6 +219,7 @@ async def _enqueue_or_start_single_song(
     is_busy = state.reconnecting or (is_vc_active(vc) and (state.current is not None if require_current_for_queue else True))
     state.queue.append(song)
     if is_busy:
+        schedule_next_preload(state, vc)
         embed = build_song_queued_embed(selected_bot, song, state, len(state.queue), interaction)
         await interaction.followup.send(embed=embed)
     else:
@@ -344,22 +346,15 @@ async def _import_external_playlist(
 
     if not is_vc_active(vc):
         await play_next(selected_bot, bot_guild)
+    else:
+        schedule_next_preload(state, vc)
 
 
 async def _search_first_playable_entry(search_q: str) -> Optional[Dict[str, Any]]:
     try:
-        data = await run_media(
-            lambda q=search_q: get_thread_ytdl(extract_flat=False, noplaylist=True).extract_info(q, download=False)
-        )
-        if data and 'entries' in data and data['entries']:
-            for entry in data['entries']:
-                if entry and isinstance(entry, dict) and (entry.get('url') or entry.get('formats')):
-                    return entry
-        elif data and isinstance(data, dict) and (data.get('url') or data.get('formats')):
-            return data
+        return await run_media(lambda q=search_q: resolve_search_query_sync(q))
     except Exception:
         return None
-    return None
 
 
 async def _resolve_external_service(
@@ -515,6 +510,8 @@ async def _handle_youtube_playlist_play(
 
     if not is_vc_active(vc):
         await play_next(selected_bot, bot_guild)
+    else:
+        schedule_next_preload(state, vc)
 
 
 async def _extract_single_track_info(
@@ -1062,6 +1059,8 @@ async def _handle_replay(interaction: discord.Interaction, position: int = 1) ->
 
         if not is_vc_active(vc):
             await play_next(selected_bot, bot_guild)
+        else:
+            schedule_next_preload(state, vc)
     finally:
         state.pending_requests -= 1
 
@@ -1215,6 +1214,8 @@ async def _fav_play(interaction: discord.Interaction, uid: int) -> None:
         await interaction.followup.send(embed=embed)
         if not is_vc_active(vc):
             await play_next(selected_bot, bot_guild)
+        else:
+            schedule_next_preload(state, vc)
     finally:
         state.pending_requests -= 1
 

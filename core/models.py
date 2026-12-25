@@ -47,9 +47,41 @@ class BufferedAudioSource(discord.AudioSource):
         self._cleaned = False
         self._finished = False
         self.first_frame = threading.Event()
+        self._waiter_lock = threading.Lock()
+        self._waiters: list[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = []
         self._started = False
         self._thread = threading.Thread(target=self._worker, daemon=True)
         self._thread.start()
+
+    def _notify_waiters(self) -> None:
+        with self._waiter_lock:
+            waiters = list(self._waiters)
+        for loop, event in waiters:
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(event.set)
+
+    async def wait_ready(self, timeout: float = 5.0) -> bool:
+        """Await the first PCM frame or stream EOF without polling."""
+        if self.first_frame.is_set():
+            return True
+        if self._finished:
+            return False
+        loop = asyncio.get_running_loop()
+        event = asyncio.Event()
+        waiter = (loop, event)
+        with self._waiter_lock:
+            if self.first_frame.is_set():
+                return True
+            if self._finished:
+                return False
+            self._waiters.append(waiter)
+        try:
+            await asyncio.wait_for(event.wait(), timeout=timeout)
+        finally:
+            with self._waiter_lock:
+                if waiter in self._waiters:
+                    self._waiters.remove(waiter)
+        return self.first_frame.is_set()
 
     def __del__(self):
         try:
@@ -71,12 +103,16 @@ class BufferedAudioSource(discord.AudioSource):
                 data = self.source.read()
                 if not data:
                     self._finished = True
+                    self._notify_waiters()
                     break
-                self.first_frame.set()
+                if not self.first_frame.is_set():
+                    self.first_frame.set()
+                    self._notify_waiters()
                 self._put_frame(data)
         except Exception:
             logger.debug("BufferedAudioSource worker stopped", exc_info=True)
             self._finished = True
+            self._notify_waiters()
 
     def is_opus(self) -> bool:
         return False
@@ -117,6 +153,8 @@ class BufferedAudioSource(discord.AudioSource):
                 return
             self._cleaned = True
         self._stop_event.set()
+        self._finished = True
+        self._notify_waiters()
         self._drain_buffer()
         if hasattr(self.source, 'cleanup') and callable(self.source.cleanup):
             try:

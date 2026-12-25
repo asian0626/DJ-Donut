@@ -566,6 +566,9 @@ class MusicControllerView(discord.ui.LayoutView):
             self.state.queue.append(s)
             added_count += 1
         self.state.last_active = time.time()
+        from core.player import schedule_next_preload
+
+        schedule_next_preload(self.state, self._get_vc(interaction))
         await self._refresh_interaction(interaction)
         await interaction.followup.send(f"⭐ 已成功將您收藏的 **`{added_count}`** 首最愛歌曲排入當前待播隊列！", ephemeral=True)
 
@@ -579,6 +582,9 @@ class MusicControllerView(discord.ui.LayoutView):
         random.shuffle(q_list)
         self.state.queue = deque(q_list)
         self.state.last_active = time.time()
+        from core.player import schedule_next_preload
+
+        schedule_next_preload(self.state, self._get_vc(interaction))
         await self._refresh_interaction(interaction)
         await interaction.followup.send(t('shuffle_success', interaction, count=len(self.state.queue)), ephemeral=True)
 
@@ -693,11 +699,13 @@ class SearchSelectView(discord.ui.View):
         self.stop()
 
         from core.dispatcher import get_bot_guild
-        from core.player import play_next
+        from core.player import play_next, schedule_next_preload
         bot_guild = get_bot_guild(self.bot, guild.id, interaction.guild) or guild
         vc = (bot_guild.voice_client if bot_guild else None) or discord.utils.get(getattr(self.bot, 'voice_clients', []), guild__id=guild.id)
         if not is_vc_active(vc) and bot_guild:
             await play_next(self.bot, bot_guild)
+        else:
+            schedule_next_preload(state, vc)
 
     async def on_timeout(self) -> None:
         self.select_menu.disabled = True
