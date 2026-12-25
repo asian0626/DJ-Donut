@@ -1,3 +1,4 @@
+import asyncio
 from contextvars import ContextVar
 import re
 import time
@@ -717,6 +718,40 @@ async def _compute_autocomplete_choices(
     return choices[:10]
 
 
+async def _acquire_room_bot_vc(
+    interaction: discord.Interaction,
+    voice_channel: Any,
+    timeout: float = 20.0,
+) -> Optional[Tuple[MusicNodeBot, discord.Guild, GuildMusicState, Any]]:
+    async with guild_dispatch_lock(interaction.guild_id or 0):
+        selected_bot, is_new_join = await find_best_bot_for_channel(
+            interaction.guild_id, voice_channel, interaction.guild
+        )
+        if not selected_bot:
+            await interaction.followup.send(t('no_bot_available', interaction))
+            return None
+        bot_guild = get_bot_guild(selected_bot, interaction.guild_id, interaction.guild) or interaction.guild
+        if not bot_guild:
+            await interaction.followup.send(t('bot_not_in_guild', interaction, bot_name=selected_bot.node_name))
+            return None
+        if _bot_busy_elsewhere(selected_bot, bot_guild, voice_channel):
+            await interaction.followup.send(t('player_bot_busy', interaction))
+            return None
+        state = selected_bot.get_state(interaction.guild_id)
+        state.pending_requests += 1
+        try:
+            vc = await _ensure_vc_connected(
+                selected_bot, bot_guild, interaction.guild_id, voice_channel, is_new_join, timeout
+            )
+        except Exception as e:
+            state.pending_requests -= 1
+            await interaction.followup.send(
+                t('connect_failed', interaction, bot_name=selected_bot.node_name, error=str(e))
+            )
+            return None
+    return selected_bot, bot_guild, state, vc
+
+
 async def _handle_search(interaction: discord.Interaction, keyword: str) -> None:
     voice_channel = await get_user_voice_channel(interaction)
     if not voice_channel:
@@ -724,58 +759,44 @@ async def _handle_search(interaction: discord.Interaction, keyword: str) -> None
         return
 
     await interaction.response.defer()
-    selected_bot, _is_new_join = await find_best_bot_for_channel(
-        interaction.guild_id, voice_channel, interaction.guild
-    )
-    if not selected_bot:
-        await interaction.followup.send(t('no_bot_available', interaction))
+    acquired = await _acquire_room_bot_vc(interaction, voice_channel, timeout=20.0)
+    if not acquired:
         return
-
-    bot_guild = get_bot_guild(selected_bot, interaction.guild_id, interaction.guild) or interaction.guild
-    vc = (bot_guild.voice_client if bot_guild else None) or discord.utils.get(
-        getattr(selected_bot, 'voice_clients', []), guild__id=interaction.guild_id
-    )
-
-    if not selected_bot.get_state(interaction.guild_id).reconnecting and (not vc or not is_vc_connected(vc) or getattr(getattr(vc, 'channel', None), 'id', None) != voice_channel.id):
+    selected_bot, bot_guild, state, _vc = acquired
+    try:
+        query = f"ytsearch5:{keyword}"
         try:
-            vc = await safe_voice_connect(selected_bot, voice_channel, timeout=20.0)
-        except Exception as e:
-            await interaction.followup.send(
-                t('connect_failed', interaction, bot_name=selected_bot.node_name, error=str(e))
+            data = await run_media(
+                lambda q=query: get_thread_ytdl(extract_flat=True, noplaylist=True).extract_info(q, download=False)
             )
+        except Exception as e:
+            await interaction.followup.send(f"❌ 搜尋失敗: `{e}`")
             return
 
-    query = f"ytsearch5:{keyword}"
-    try:
-        data = await run_media(
-            lambda q=query: get_thread_ytdl(extract_flat=True, noplaylist=True).extract_info(q, download=False)
+        raw_entries = data.get('entries', []) if (data and isinstance(data, dict)) else []
+        entries = [item for item in raw_entries if item and isinstance(item, dict) and item.get('title')][:5]
+        if not entries:
+            await interaction.followup.send(f"❌ 找不到與 `{keyword}` 相關的搜尋結果！")
+            return
+
+        embed = discord.Embed(
+            title=f"🔍 【{selected_bot.node_name}】搜尋結果 — 請選擇歌曲",
+            description=f"關鍵字：`{keyword}`\n請於下方選單點選您欲點播的歌曲：",
+            color=0x5865F2,
         )
-    except Exception as e:
-        await interaction.followup.send(f"❌ 搜尋失敗: `{e}`")
-        return
+        for i, item in enumerate(entries):
+            dur = format_duration(item.get('duration', 0))
+            embed.add_field(
+                name=f"{i + 1}. {str(item.get('title', '未知'))[:60]}",
+                value=f"⏱️ 時長: `{dur}` | 👤 上傳者: `{str(item.get('uploader', '未知'))[:30]}`",
+                inline=False,
+            )
 
-    raw_entries = data.get('entries', []) if (data and isinstance(data, dict)) else []
-    entries = [item for item in raw_entries if item and isinstance(item, dict) and item.get('title')][:5]
-    if not entries:
-        await interaction.followup.send(f"❌ 找不到與 `{keyword}` 相關的搜尋結果！")
-        return
-
-    embed = discord.Embed(
-        title=f"🔍 【{selected_bot.node_name}】搜尋結果 — 請選擇歌曲",
-        description=f"關鍵字：`{keyword}`\n請於下方選單點選您欲點播的歌曲：",
-        color=0x5865F2,
-    )
-    for i, item in enumerate(entries):
-        dur = format_duration(item.get('duration', 0))
-        embed.add_field(
-            name=f"{i + 1}. {str(item.get('title', '未知'))[:60]}",
-            value=f"⏱️ 時長: `{dur}` | 👤 上傳者: `{str(item.get('uploader', '未知'))[:30]}`",
-            inline=False,
-        )
-
-    view = SearchSelectView(selected_bot, bot_guild, interaction.user, entries)
-    msg = await interaction.followup.send(embed=embed, view=view, wait=True)
-    view.message = msg
+        view = SearchSelectView(selected_bot, bot_guild, interaction.user, entries)
+        msg = await interaction.followup.send(embed=embed, view=view, wait=True)
+        view.message = msg
+    finally:
+        state.pending_requests -= 1
 
 
 async def _handle_skip(interaction: discord.Interaction) -> None:
@@ -792,7 +813,7 @@ async def _handle_skip(interaction: discord.Interaction) -> None:
     state = b.get_state(interaction.guild_id)
     if not has_dj_permission(interaction, state):
         await interaction.response.send_message(
-            f"❌ 該指令目前僅限擁有 DJ 身分組 <@&{state.dj_role_id}> 或管理員使用！", ephemeral=True
+            t('dj_permission_denied', interaction, role_id=state.dj_role_id), ephemeral=True
         )
         return
 
@@ -801,11 +822,13 @@ async def _handle_skip(interaction: discord.Interaction) -> None:
         getattr(b, 'voice_clients', []), guild__id=interaction.guild_id
     )
     if vc and is_vc_active(vc):
+        await interaction.response.defer()
         state.skip_requested = True
         if state.loop_mode == 'single':
             state.loop_mode = 'off'
-        await safe_stop(vc)
-        await interaction.response.send_message(t('skipped', interaction, bot_name=b.node_name))
+        state.cancel_progress_task()
+        await safe_stop(vc, reason="skip")
+        await interaction.followup.send(t('skipped', interaction, bot_name=b.node_name))
     else:
         await interaction.response.send_message(t('not_playing', interaction), ephemeral=True)
 
@@ -815,6 +838,7 @@ async def _handle_force_stop_all(interaction: discord.Interaction, guild_id: Opt
     if not (perms and getattr(perms, 'administrator', False)):
         await interaction.response.send_message("❌ 強制全體退出指令僅限伺服器管理員使用！", ephemeral=True)
         return
+    await interaction.response.defer()
     stopped_names: List[str] = []
     for node_bot in NODE_BOTS:
         bg = get_bot_guild(node_bot, guild_id, interaction.guild)
@@ -826,15 +850,15 @@ async def _handle_force_stop_all(interaction: discord.Interaction, guild_id: Opt
                 b_state = node_bot.get_state(guild_id)
                 b_state.skip_requested = True
                 b_state.cleanup()
-                await safe_stop(b_vc)
+                await safe_stop(b_vc, reason="force_stop_all")
                 await safe_disconnect(b_vc)
                 stopped_names.append(node_bot.node_name)
     if stopped_names:
-        await interaction.response.send_message(
+        await interaction.followup.send(
             t('force_stopped_all', interaction, names=', '.join(stopped_names))
         )
     else:
-        await interaction.response.send_message(t('no_bots_connected', interaction), ephemeral=True)
+        await interaction.followup.send(t('no_bots_connected', interaction), ephemeral=True)
 
 
 async def _handle_stop(interaction: discord.Interaction, force_all: bool = False) -> None:
@@ -856,10 +880,11 @@ async def _handle_stop(interaction: discord.Interaction, force_all: bool = False
     state = b.get_state(interaction.guild_id)
     if not has_dj_permission(interaction, state):
         await interaction.response.send_message(
-            f"❌ 該指令目前僅限擁有 DJ 身分組 <@&{state.dj_role_id}> 或管理員使用！", ephemeral=True
+            t('dj_permission_denied', interaction, role_id=state.dj_role_id), ephemeral=True
         )
         return
 
+    await interaction.response.defer()
     state.skip_requested = True
     state.cleanup()
     bot_guild = get_bot_guild(b, interaction.guild_id, interaction.guild) or interaction.guild
@@ -867,9 +892,9 @@ async def _handle_stop(interaction: discord.Interaction, force_all: bool = False
         getattr(b, 'voice_clients', []), guild__id=interaction.guild_id
     )
     if vc:
-        await safe_stop(vc)
+        await safe_stop(vc, reason="user_stop")
         await safe_disconnect(vc)
-    await interaction.response.send_message(t('stopped_and_left', interaction, bot_name=b.node_name))
+    await interaction.followup.send(t('stopped_and_left', interaction, bot_name=b.node_name))
 
 
 async def _handle_nowplaying(interaction: discord.Interaction) -> None:
@@ -884,10 +909,12 @@ async def _handle_nowplaying(interaction: discord.Interaction) -> None:
         return
 
     state = b.get_state(interaction.guild_id)
-    if not state.current:
+    song = state.current
+    if not song:
         await interaction.response.send_message(t('not_playing', interaction), ephemeral=True)
         return
 
+    await interaction.response.defer()
     if state.current_view:
         try:
             state.current_view.stop()
@@ -902,11 +929,13 @@ async def _handle_nowplaying(interaction: discord.Interaction) -> None:
             logger.debug("Ignored exception in slash_nowplaying", exc_info=True)
     view = MusicControllerView(b, state, lang=resolve_locale(interaction))
     state.current_view = view
-    await interaction.response.send_message(view=view)
-    try:
-        state.nowplaying_message = await interaction.original_response()
-    except Exception:
-        logger.debug("Ignored exception in slash_nowplaying", exc_info=True)
+    msg = await interaction.followup.send(view=view, wait=True)
+    state.nowplaying_message = msg
+    bot_guild = get_bot_guild(b, interaction.guild_id, interaction.guild) or interaction.guild
+    if state.is_playing and state.current is song and bot_guild and (state.progress_task is None or state.progress_task.done()):
+        from core.player import _progress_updater
+
+        state.progress_task = asyncio.create_task(_progress_updater(b, bot_guild, state, song))
 
 
 async def _handle_queue(interaction: discord.Interaction) -> None:
@@ -999,65 +1028,52 @@ async def _handle_replay(interaction: discord.Interaction, position: int = 1) ->
         await interaction.response.send_message(t('must_join_voice', interaction), ephemeral=True)
         return
 
-    selected_bot, is_new_join = await find_best_bot_for_channel(
-        interaction.guild_id, voice_channel, interaction.guild
-    )
-    if not selected_bot:
-        await interaction.response.send_message(t('no_bot_available', interaction), ephemeral=True)
+    await interaction.response.defer()
+    acquired = await _acquire_room_bot_vc(interaction, voice_channel, timeout=20.0)
+    if not acquired:
         return
-
-    state = selected_bot.get_state(interaction.guild_id)
-    if not state.history:
-        await interaction.response.send_message(t('history_empty', interaction), ephemeral=True)
-        return
-    if position < 1 or position > len(state.history):
-        await interaction.response.send_message(t('replay_invalid_index', interaction), ephemeral=True)
-        return
-
-    bot_guild = get_bot_guild(selected_bot, interaction.guild_id, interaction.guild) or interaction.guild
+    selected_bot, bot_guild, state, vc = acquired
     try:
-        vc = await _ensure_vc_connected(
-            selected_bot, bot_guild, interaction.guild_id, voice_channel, is_new_join, 20.0
+        if not state.history:
+            await interaction.followup.send(t('history_empty', interaction), ephemeral=True)
+            return
+        if position < 1 or position > len(state.history):
+            await interaction.followup.send(t('replay_invalid_index', interaction), ephemeral=True)
+            return
+        if state.queue_space() <= 0:
+            await interaction.followup.send(
+                t('queue_full', interaction, max_size=MAX_QUEUE_SIZE), ephemeral=True
+            )
+            return
+
+        history_song = state.history[position - 1]
+        new_song = Song(
+            history_song.data, requester=interaction.user, wavelink_track=history_song.wavelink_track
         )
-    except Exception as e:
-        await interaction.response.send_message(
-            t('connect_failed', interaction, bot_name=selected_bot.node_name, error=str(e)),
-            ephemeral=True,
+        new_song.stream_url = history_song.stream_url
+        new_song.duration = history_song.duration
+        new_song.thumbnail = history_song.thumbnail
+
+        if interaction.channel and hasattr(interaction.channel, 'send'):
+            state.text_channel = interaction.channel
+        state.queue.append(new_song)
+
+        embed = discord.Embed(
+            title=f"🔄 【{selected_bot.node_name}】重新加入播放隊列！",
+            description=f"**[{new_song.title}]({new_song.url})**",
+            color=0x2ECC71,
         )
-        return
+        embed.add_field(name="⏱️ 時長", value=f"`{format_duration(new_song.duration)}`", inline=True)
+        embed.add_field(name="👤 點播者", value=interaction.user.mention, inline=True)
+        embed.add_field(name="📍 隊列位置", value=f"`第 {len(state.queue)} 位`", inline=True)
+        if new_song.thumbnail:
+            embed.set_thumbnail(url=new_song.thumbnail)
+        await interaction.followup.send(embed=embed)
 
-    if state.queue_space() <= 0:
-        await interaction.response.send_message(
-            t('queue_full', interaction, max_size=MAX_QUEUE_SIZE), ephemeral=True
-        )
-        return
-
-    history_song = state.history[position - 1]
-    new_song = Song(
-        history_song.data, requester=interaction.user, wavelink_track=history_song.wavelink_track
-    )
-    new_song.stream_url = history_song.stream_url
-    new_song.duration = history_song.duration
-    new_song.thumbnail = history_song.thumbnail
-
-    if interaction.channel and hasattr(interaction.channel, 'send'):
-        state.text_channel = interaction.channel
-    state.queue.append(new_song)
-
-    embed = discord.Embed(
-        title=f"🔄 【{selected_bot.node_name}】重新加入播放隊列！",
-        description=f"**[{new_song.title}]({new_song.url})**",
-        color=0x2ECC71,
-    )
-    embed.add_field(name="⏱️ 時長", value=f"`{format_duration(new_song.duration)}`", inline=True)
-    embed.add_field(name="👤 點播者", value=interaction.user.mention, inline=True)
-    embed.add_field(name="📍 隊列位置", value=f"`第 {len(state.queue)} 位`", inline=True)
-    if new_song.thumbnail:
-        embed.set_thumbnail(url=new_song.thumbnail)
-    await interaction.response.send_message(embed=embed)
-
-    if not is_vc_active(vc):
-        await play_next(selected_bot, bot_guild)
+        if not is_vc_active(vc):
+            await play_next(selected_bot, bot_guild)
+    finally:
+        state.pending_requests -= 1
 
 
 async def _fav_list(interaction: discord.Interaction, uid: int) -> None:
@@ -1186,41 +1202,31 @@ async def _fav_play(interaction: discord.Interaction, uid: int) -> None:
         await interaction.response.send_message(t('must_join_voice', interaction), ephemeral=True)
         return
     await interaction.response.defer()
-    selected_bot, is_new_join = await find_best_bot_for_channel(
-        interaction.guild_id, voice_channel, interaction.guild
-    )
-    if not selected_bot:
-        await interaction.followup.send(t('no_bot_available', interaction))
+    acquired = await _acquire_room_bot_vc(interaction, voice_channel, timeout=25.0)
+    if not acquired:
         return
-    bot_guild = get_bot_guild(selected_bot, interaction.guild_id, interaction.guild) or interaction.guild
+    selected_bot, bot_guild, state, vc = acquired
     try:
-        vc = await _ensure_vc_connected(
-            selected_bot, bot_guild, interaction.guild_id, voice_channel, is_new_join, 25.0
+        if state.queue_space() <= 0:
+            await interaction.followup.send(t('queue_full', interaction, max_size=MAX_QUEUE_SIZE))
+            return
+        if interaction.channel and hasattr(interaction.channel, 'send'):
+            state.text_channel = interaction.channel
+        new_songs = _fav_items_to_songs(favs, state.queue_space(), interaction.user)
+        state.queue.extend(new_songs)
+        embed = discord.Embed(
+            title=f"❤️ 【{selected_bot.node_name}】已匯入個人最愛收藏歌單！",
+            description=f"已將 **{interaction.user.display_name}** 的 **`{len(new_songs)}`** 首收藏曲目排入待播清單！",
+            color=0xFF6B81,
         )
-    except Exception as e:
-        await interaction.followup.send(
-            t('connect_failed', interaction, bot_name=selected_bot.node_name, error=str(e))
-        )
-        return
-    state = selected_bot.get_state(interaction.guild_id)
-    if state.queue_space() <= 0:
-        await interaction.followup.send(t('queue_full', interaction, max_size=MAX_QUEUE_SIZE))
-        return
-    if interaction.channel and hasattr(interaction.channel, 'send'):
-        state.text_channel = interaction.channel
-    new_songs = _fav_items_to_songs(favs, state.queue_space(), interaction.user)
-    state.queue.extend(new_songs)
-    embed = discord.Embed(
-        title=f"❤️ 【{selected_bot.node_name}】已匯入個人最愛收藏歌單！",
-        description=f"已將 **{interaction.user.display_name}** 的 **`{len(new_songs)}`** 首收藏曲目排入待播清單！",
-        color=0xFF6B81,
-    )
-    embed.add_field(name="📍 當前隊列總數", value=f"`{len(state.queue)}` 首", inline=True)
-    embed.add_field(name="🤖 服務節點", value=f"`{selected_bot.node_name}`", inline=True)
-    embed.add_field(name="👤 點播者", value=interaction.user.mention, inline=True)
-    await interaction.followup.send(embed=embed)
-    if not is_vc_active(vc):
-        await play_next(selected_bot, bot_guild)
+        embed.add_field(name="📍 當前隊列總數", value=f"`{len(state.queue)}` 首", inline=True)
+        embed.add_field(name="🤖 服務節點", value=f"`{selected_bot.node_name}`", inline=True)
+        embed.add_field(name="👤 點播者", value=interaction.user.mention, inline=True)
+        await interaction.followup.send(embed=embed)
+        if not is_vc_active(vc):
+            await play_next(selected_bot, bot_guild)
+    finally:
+        state.pending_requests -= 1
 
 
 async def _handle_favorite(

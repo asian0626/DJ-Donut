@@ -395,11 +395,12 @@ class MusicControllerView(discord.ui.LayoutView):
         if not vc or not self.state.current:
             await interaction.response.send_message(t('not_playing', interaction), ephemeral=True)
             return
+        await interaction.response.defer(ephemeral=True)
         self.state.last_active = time.time()
         self.state.skip_requested = True
         self.state.queue.appendleft(self.state.current)
         await safe_stop(vc, reason="replay")
-        await interaction.response.send_message("⏮️ 重播當前歌曲！", ephemeral=True)
+        await interaction.followup.send("⏮️ 重播當前歌曲！", ephemeral=True)
 
     async def play_pause(self, interaction: discord.Interaction):
         if not await self._can_change_player(interaction):
@@ -431,13 +432,14 @@ class MusicControllerView(discord.ui.LayoutView):
         if not vc:
             await interaction.response.send_message(t('not_playing', interaction), ephemeral=True)
             return
+        await interaction.response.defer()
         self.state.last_active = time.time()
         self.state.skip_requested = True
         if self.state.loop_mode == 'single':
             self.state.loop_mode = 'off'
         self.state.cancel_progress_task()
         await safe_stop(vc, reason="skip")
-        await interaction.response.send_message(t('skipped', interaction, bot_name=self.bot.node_name))
+        await interaction.followup.send(t('skipped', interaction, bot_name=self.bot.node_name))
 
     async def toggle_loop(self, interaction: discord.Interaction):
         if not await self._can_change_player(interaction):

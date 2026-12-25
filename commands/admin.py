@@ -286,7 +286,6 @@ async def _handle_history(interaction: discord.Interaction) -> None:
         color=0x3498DB,
     )
     history_list = list(state.history)
-    history_list.reverse()
     desc_lines = []
     for i, s in enumerate(history_list[:15], 1):
         dur = format_duration(s.duration)
