@@ -71,6 +71,7 @@ class MusicNodeBot(commands.Bot):
         self.states: Dict[int, GuildMusicState] = {}
         self.lavalink_connected = False
         self._cleanup_task_started = False
+        self._bg_tasks: List[asyncio.Task[Any]] = []
 
         super().__init__(
             command_prefix=commands.when_mentioned,
@@ -84,9 +85,21 @@ class MusicNodeBot(commands.Bot):
             self.states[gid] = GuildMusicState(gid)
         return self.states[gid]
 
+    def _spawn_bg_task(self, coro: Any) -> asyncio.Task[Any]:
+        task: asyncio.Task[Any] = asyncio.create_task(coro)
+        self._bg_tasks.append(task)
+        task.add_done_callback(lambda done: self._bg_tasks.remove(done) if done in self._bg_tasks else None)
+        return task
+
     async def close(self) -> None:
         try:
             self.snapshot_all_states()
+            bg_tasks = [t for t in self._bg_tasks if not t.done()]
+            for task in bg_tasks:
+                task.cancel()
+            if bg_tasks:
+                await asyncio.gather(*bg_tasks, return_exceptions=True)
+            self._bg_tasks.clear()
             for state in list(self.states.values()):
                 recovery = state.recovery_task
                 state.cleanup()
@@ -363,6 +376,6 @@ class MusicNodeBot(commands.Bot):
         await self.change_presence(status=discord.Status.online, activity=activity)
         if not self._cleanup_task_started:
             self._cleanup_task_started = True
-            self.loop.create_task(self._periodic_state_cleanup())
-            self.loop.create_task(self._periodic_queue_snapshot())
-            self.loop.create_task(self._restore_persisted_queues())
+            self._spawn_bg_task(self._periodic_state_cleanup())
+            self._spawn_bg_task(self._periodic_queue_snapshot())
+            self._spawn_bg_task(self._restore_persisted_queues())

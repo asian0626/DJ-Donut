@@ -18,13 +18,15 @@ from config import (
     EQ_PRESETS,
     MAX_QUEUE_SIZE,
     get_ffmpeg_options,
+    get_guild_settings,
     invalidate_cached_stream,
     is_stream_url_expired,
-    load_all_guild_settings,
     logger,
     run_media,
     stream_cache_key,
 )
+
+_SILENCE_FRAME = bytes(3840)
 
 
 class BufferedAudioSource(discord.AudioSource):
@@ -41,6 +43,8 @@ class BufferedAudioSource(discord.AudioSource):
         self.max_silence_frames = max_silence_frames
         self._consecutive_silence = 0
         self._stop_event = threading.Event()
+        self._cleanup_lock = threading.Lock()
+        self._cleaned = False
         self._finished = False
         self.first_frame = threading.Event()
         self._started = False
@@ -96,7 +100,7 @@ class BufferedAudioSource(discord.AudioSource):
                 )
                 self._finished = True
                 return b''
-            return bytes(3840)
+            return _SILENCE_FRAME
 
     def _drain_buffer(self) -> None:
         try:
@@ -108,6 +112,10 @@ class BufferedAudioSource(discord.AudioSource):
             logger.debug("Ignored exception in cleanup", exc_info=True)
 
     def cleanup(self) -> None:
+        with self._cleanup_lock:
+            if self._cleaned:
+                return
+            self._cleaned = True
         self._stop_event.set()
         self._drain_buffer()
         if hasattr(self.source, 'cleanup') and callable(self.source.cleanup):
@@ -207,7 +215,7 @@ class GuildMusicState:
         self.current_view: Optional[discord.ui.View | discord.ui.LayoutView] = None
         self.progress_task: Optional[asyncio.Task[Any]] = None
         self.preload_task: Optional[asyncio.Task[Any]] = None
-        self. _auto_leave_task: Optional[asyncio.Task[Any]] = None
+        self._auto_leave_task: Optional[asyncio.Task[Any]] = None
         self.nowplaying_message: Optional[discord.Message] = None
         self.voice_channel: Optional[Any] = None
         self.voice_status = VoiceChannelStatus()
@@ -228,6 +236,11 @@ class GuildMusicState:
             self.preload_task.cancel()
             self.preload_task = None
 
+    def cancel_auto_leave_task(self) -> None:
+        if self._auto_leave_task and not self._auto_leave_task.done():
+            self._auto_leave_task.cancel()
+        self._auto_leave_task = None
+
     def touch(self) -> None:
         self.last_active = time.time()
 
@@ -240,6 +253,7 @@ class GuildMusicState:
         self.last_active = time.time()
         self.cancel_progress_task()
         self.cancel_preload_task()
+        self.cancel_auto_leave_task()
         if self.current_view:
             try:
                 self.current_view.stop()
@@ -269,7 +283,7 @@ class GuildMusicState:
         return max(0, MAX_QUEUE_SIZE - len(self.queue))
 
     def load_persisted_settings(self) -> None:
-        data = load_all_guild_settings().get(str(self.guild_id), {})
+        data = get_guild_settings(self.guild_id)
         if "volume" in data:
             self.volume = float(data["volume"])
         if "lang" in data:

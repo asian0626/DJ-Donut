@@ -13,8 +13,6 @@ from config import (
     MAX_QUEUE_SIZE,
     COMMAND_COOLDOWN,
     SPOTIFY_URL_REGEX,
-    NETEASE_URL_REGEX,
-    APPLE_MUSIC_URL_REGEX,
     HAS_WAVELINK,
     wavelink,
     get_thread_ytdl,
@@ -46,8 +44,8 @@ from core.dispatcher import (
 )
 from core.player import play_next, safe_stop, safe_disconnect
 from platforms.spotify import resolve_spotify
-from platforms.netease import resolve_netease
-from platforms.apple_music import resolve_apple_music
+from platforms.netease import is_netease_url as _is_netease_url, resolve_netease
+from platforms.apple_music import is_apple_music_url as _is_apple_music_url, resolve_apple_music
 from ui.embeds import (
     build_queue_embed,
     build_song_queued_embed,
@@ -252,9 +250,8 @@ async def _try_lavalink_direct_play(
 ) -> bool:
     is_custom_music_service = bool(
         SPOTIFY_URL_REGEX.search(query)
-        or NETEASE_URL_REGEX.search(query)
-        or APPLE_MUSIC_URL_REGEX.search(query)
-        or ("163cn.tv" in query or "163.lu" in query or "apple.co" in query)
+        or _is_netease_url(query)
+        or _is_apple_music_url(query)
         or ("playlist" in query.lower() or "list=" in query.lower())
     )
     if not (selected_bot.lavalink_connected and HAS_WAVELINK and not is_custom_music_service):
@@ -602,15 +599,8 @@ async def _handle_play(
             return
 
         is_spotify = bool(SPOTIFY_URL_REGEX.search(query))
-        is_netease = bool(
-            NETEASE_URL_REGEX.search(query)
-            or "163cn.tv" in query
-            or "163.lu" in query
-            or "music.163.com" in query
-        )
-        is_apple = bool(
-            APPLE_MUSIC_URL_REGEX.search(query) or "apple.co" in query or "music.apple.com" in query
-        )
+        is_netease = _is_netease_url(query)
+        is_apple = _is_apple_music_url(query)
 
         if is_spotify or is_netease or is_apple:
             await _handle_external_platform_play(

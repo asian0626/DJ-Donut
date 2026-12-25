@@ -1,6 +1,7 @@
 import json
 import re
 from typing import Any, List, Optional
+from urllib.parse import urlsplit
 
 from config import get_cached_metadata, get_http_session, logger, set_cached_metadata
 
@@ -8,6 +9,21 @@ APPLE_MUSIC_URL_REGEX = re.compile(
     r'(?:https?://)?music\.apple\.com/(?:([a-z]{2})/)?(album|playlist|song)/([^/?#]+)(?:/(\d+|pl\.[a-zA-Z0-9]+))?(?:\?.*?\bi=(\d+))?',
     re.IGNORECASE
 )
+
+
+def _apple_host(url: str) -> str:
+    raw = (url or '').strip()
+    if not raw:
+        return ''
+    candidate = raw if '://' in raw else f'https://{raw}'
+    parts = urlsplit(candidate)
+    if parts.scheme not in ('http', 'https') or not parts.hostname:
+        return ''
+    return parts.hostname.lower().rstrip('.')
+
+
+def is_apple_music_url(url: str) -> bool:
+    return _apple_host(url) in ('music.apple.com', 'apple.co')
 
 _HEADERS = {
     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
@@ -198,20 +214,29 @@ async def _dispatch_apple_lookup(
 
 
 async def resolve_apple_music(url: str) -> Optional[dict]:
+    host = _apple_host(url)
+    if host not in ('music.apple.com', 'apple.co'):
+        return None
     cached = get_cached_metadata(url)
     if cached:
         return cached
 
     session = await get_http_session()
-    resolved_url = url
-    if "apple.co" in url:
+    resolved_url = url if '://' in url else f'https://{url}'
+    if host == 'apple.co':
         try:
             async with session.get(
-                url, headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'}, allow_redirects=True
+                resolved_url,
+                headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'},
+                allow_redirects=True,
+                max_redirects=5,
             ) as resp:
                 resolved_url = str(resp.url)
         except Exception:
-            resolved_url = url
+            return None
+
+    if _apple_host(resolved_url) != 'music.apple.com':
+        return None
 
     m = APPLE_MUSIC_URL_REGEX.search(resolved_url)
     if not m:
